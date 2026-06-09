@@ -1,0 +1,270 @@
+Yes. Since your current bot already has the core support flow:
+
+**Payment Proof → Check Status → Invoice Copy → Speak to Staff → New Customer**
+
+The next features should not be random extras. They should either reduce staff workload, make the demo stronger, or solve Etronin’s real message overflow problem.
+
+## Must-have feature upgrades
+
+### 1. Climate Voucher / CDC Enquiry button
+
+This is probably the most important missing button.
+
+Add a button:
+
+```text
+🎟️ Climate Voucher / CDC Enquiry
+```
+
+Flow:
+
+```text
+Customer clicks Climate Voucher / CDC Enquiry
+↓
+Bot asks: Send product link or upload screenshot
+↓
+Bot asks: Are you using Climate Voucher / CDC Voucher?
+↓
+Bot asks: Name
+↓
+Bot asks: Phone
+↓
+Bot asks: Remarks
+↓
+Bot creates Enquiry ID
+↓
+Bot forwards structured enquiry to staff group
+```
+
+Why it matters: this tackles the real issue where customers message from Shopee/website because voucher handling needs staff follow-up.
+
+---
+
+### 2. FAQ / Common Questions
+
+Add button:
+
+```text
+❓ FAQ / Common Questions
+```
+
+Inside:
+
+```text
+1. Delivery timeframe
+2. Installation questions
+3. Payment methods
+4. Climate Voucher usage
+5. Warranty
+6. Returns / exchange
+7. Contact staff
+```
+
+This is easy to build and useful because staff do not need to answer the same questions repeatedly.
+
+For example:
+
+```text
+Q: Can I use Climate Voucher?
+A: Selected eligible appliances may support Climate Voucher. Please send us the product link or screenshot and our staff will verify eligibility.
+```
+
+---
+
+### 3. Enquiry tracking ID
+
+Right now orders have `INV-0001`, but new customers without order ID should also get a reference.
+
+Example:
+
+```text
+ENQ-0001
+```
+
+When someone uses **Speak to Staff** or **Climate Voucher Enquiry**, bot replies:
+
+```text
+✅ Your enquiry has been submitted.
+
+Enquiry ID: ENQ-0001
+Our staff will follow up shortly.
+```
+
+This makes the bot feel more professional and helps staff track messages.
+
+---
+
+### 4. Staff group ticket formatting
+
+Make every staff notification clean and consistent.
+
+Example:
+
+```text
+🟢 New Climate Voucher Enquiry
+
+Enquiry ID: ENQ-0004
+Customer: Tan Wei Ming
+Phone: 91234567
+Telegram: @damien
+
+Product:
+Toshiba AW-M1000FS washer
+
+Voucher Intent: Yes
+Remarks: Wants to use voucher, delivery to Tampines
+
+Action Required:
+Verify stock, voucher eligibility, final price, and contact customer.
+```
+
+This is very useful because staff do not need to dig through messy chat messages.
+
+---
+
+### 5. Customer details reuse
+
+If a customer already entered name and phone before, the bot should not keep asking again.
+
+Simple logic:
+
+```text
+If Telegram Chat ID exists in previous enquiry/order:
+Reuse name and phone
+Ask: “Are these details still correct?”
+```
+
+Buttons:
+
+```text
+✅ Yes, continue
+✏️ Update details
+```
+
+This directly fixes company feedback about repeated name/phone questions.
+
+---
+
+## Nice-to-have features
+
+### 6. Payment instructions button
+
+Add:
+
+```text
+💳 Payment Methods
+```
+
+Show:
+
+```text
+PayNow / Bank Transfer details
+Company name
+UEN / QR instructions if available
+Reminder: upload screenshot after payment
+```
+
+This reduces repeated payment questions.
+
+---
+
+### 7. Payment reminder status
+
+For orders with `Awaiting Payment`, bot can say:
+
+```text
+Your order is still awaiting payment.
+Please upload your payment proof after making payment.
+```
+
+This can be shown when customer checks order status.
+
+You do not need automatic scheduled reminders yet. Just display it during status check.
+
+---
+
+### 8. “I don’t know my Order ID” recovery
+
+Add this under **Check Order Status** or **Submit Payment Proof**:
+
+```text
+I don’t know my Order ID
+```
+
+Then ask:
+
+```text
+Please enter your phone number.
+```
+
+Bot searches by phone and shows matching orders.
+
+This is more useful than `/staffsearch` because customers may forget their invoice ID.
+
+---
+
+### 9. Delivery / Installation issue flow
+
+Inside **Speak to Staff**, if they choose delivery/installation issue, ask one extra question:
+
+```text
+What is the issue?
+1. Change delivery date
+2. Installer not arrived
+3. Need installation update
+4. Wrong address
+5. Others
+```
+
+Then forward it to staff with higher clarity.
+
+---
+
+### 10. Admin-only “Mark Issue Resolved”
+
+When staff receives a support ticket in the staff group, add button:
+
+```text
+✅ Mark Resolved
+```
+
+This updates the enquiry/ticket status in Google Sheets.
+
+This is useful, but only build it after the main flows are stable.
+
+---
+
+## Best final main menu
+
+I would change your menu to this:
+
+```text
+📤 Submit Payment Proof
+🔍 Check Order Status
+
+📄 Request Invoice Copy
+🎟️ Climate Voucher / CDC Enquiry
+
+👨‍💼 Speak to Staff
+❓ FAQ / Common Questions
+```
+
+Then for new customers, put it inside Climate Voucher or Speak to Staff instead of making it a big separate button.
+
+## Priority order
+
+Build in this order:
+
+1. **Climate Voucher / CDC Enquiry**
+2. **FAQ / Common Questions**
+3. **Customer details reuse**
+4. **I don’t know my Order ID / search by phone**
+5. **Mark issue resolved**
+
+The most important one is definitely:
+
+```text
+🎟️ Climate Voucher / CDC Enquiry
+```
+
+That is the feature that makes the bot clearly useful beyond just checking order status.

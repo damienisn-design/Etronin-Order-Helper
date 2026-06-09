@@ -112,44 +112,22 @@ export async function ensureSheetHeaders() {
 
   const sheetDefs: Record<string, string[]> = {
     Orders: [
-      "Order ID",
-      "Date Created",
-      "Name",
-      "Phone",
-      "Address",
-      "Products",
-      "Total Amount",
-      "Payment Status",
-      "Order Status",
-      "Delivery Status",
-      "Voucher Used",
-      "Voucher Amount",
-      "Telegram Chat ID",
-      "Notes",
+      "Order ID", "Date Created", "Name", "Phone", "Address",
+      "Products", "Total Amount", "Payment Status", "Order Status",
+      "Delivery Status", "Voucher Used", "Voucher Amount", "Telegram Chat ID", "Notes",
     ],
     Payments: [
-      "Payment ID",
-      "Order ID",
-      "Payment Method",
-      "Amount Paid",
-      "Payment Status",
-      "Proof Submitted",
-      "Proof Submitted Date",
-      "Proof File ID",
-      "Staff Verified By",
-      "Staff Verified Date",
-      "Customer Chat ID",
-      "Remarks",
+      "Payment ID", "Order ID", "Payment Method", "Amount Paid", "Payment Status",
+      "Proof Submitted", "Proof Submitted Date", "Proof File ID",
+      "Staff Verified By", "Staff Verified Date", "Customer Chat ID", "Remarks",
+    ],
+    Enquiries: [
+      "Enquiry ID", "Date Created", "Name", "Phone", "Telegram Username",
+      "Enquiry Type", "Product Link / Screenshot", "Voucher Intent",
+      "Message", "Status", "Staff Remarks",
     ],
     "Staff Support": [
-      "Ticket ID",
-      "Date",
-      "Name",
-      "Phone",
-      "Category",
-      "Message",
-      "Photo",
-      "Status",
+      "Ticket ID", "Date", "Name", "Phone", "Category", "Message", "Photo", "Status",
     ],
   };
 
@@ -195,12 +173,7 @@ export interface OrderSummary {
   notes: string;
 }
 
-export async function getOrderByInvoiceNo(invoiceNo: string): Promise<OrderSummary | null> {
-  const rows = await getRows("Orders");
-  const key = invoiceNo.trim().toUpperCase();
-  const row = rows.slice(1).find((r) => (r[0] ?? "").trim().toUpperCase() === key);
-  if (!row) return null;
-
+function rowToOrderSummary(row: string[]): OrderSummary {
   return {
     invoiceNo: row[ORDER_COL.orderId - 1] ?? "",
     customerName: row[ORDER_COL.name - 1] ?? "",
@@ -216,6 +189,40 @@ export async function getOrderByInvoiceNo(invoiceNo: string): Promise<OrderSumma
     telegramChatId: row[ORDER_COL.telegramChatId - 1] ?? "",
     notes: row[ORDER_COL.notes - 1] ?? "",
   };
+}
+
+export async function getOrderByInvoiceNo(invoiceNo: string): Promise<OrderSummary | null> {
+  const rows = await getRows("Orders");
+  const key = invoiceNo.trim().toUpperCase();
+  const row = rows.slice(1).find((r) => (r[0] ?? "").trim().toUpperCase() === key);
+  return row ? rowToOrderSummary(row) : null;
+}
+
+// Search all orders for a given phone number (normalised).
+export async function getOrdersByPhone(phone: string): Promise<OrderSummary[]> {
+  const rows = await getRows("Orders");
+  const cleanPhone = (p: string) =>
+    p.replace(/[\s\-\(\)]/g, "").replace(/^(\+65|65)/, "");
+  const target = cleanPhone(phone);
+  return rows
+    .slice(1)
+    .filter((r) => cleanPhone(r[ORDER_COL.phone - 1] ?? "") === target)
+    .map(rowToOrderSummary);
+}
+
+// Look up the most recent name + phone for a given Telegram Chat ID.
+export async function getCustomerByTelegramId(
+  chatId: string,
+): Promise<{ name: string; phone: string } | null> {
+  const rows = await getRows("Orders");
+  const match = [...rows.slice(1)]
+    .reverse()
+    .find((r) => (r[ORDER_COL.telegramChatId - 1] ?? "").trim() === chatId);
+  if (!match) return null;
+  const name = (match[ORDER_COL.name - 1] ?? "").trim();
+  const phone = (match[ORDER_COL.phone - 1] ?? "").trim();
+  if (!name || !phone) return null;
+  return { name, phone };
 }
 
 export async function updatePaymentProof(
@@ -234,11 +241,9 @@ export async function updatePaymentProof(
   if (orderIdx === -1) return false;
 
   const orderSheetRow = orderIdx + 1;
-  // Update Payment Status (col H = 8) and Telegram Chat ID (col M = 13)
   await updateRow("Orders", orderSheetRow, ORDER_COL.paymentStatus, STATUS);
   await updateRow("Orders", orderSheetRow, ORDER_COL.telegramChatId, customerChatId);
 
-  // Keep a separate Payments log
   const payRows = await getRows("Payments");
   const payIdx = payRows.findIndex(
     (r, i) => i > 0 && (r[1] ?? "").trim().toUpperCase() === key,
@@ -246,18 +251,9 @@ export async function updatePaymentProof(
 
   if (payIdx === -1) {
     await appendRow("Payments", [
-      generateId("PAY"),
-      key,
-      "PayNow / Bank Transfer",
+      generateId("PAY"), key, "PayNow / Bank Transfer",
       orderRows[orderIdx]?.[ORDER_COL.totalAmount - 1] ?? "",
-      STATUS,
-      "Yes",
-      ts,
-      fileId,
-      "",
-      "",
-      customerChatId,
-      "Proof sent to staff group",
+      STATUS, "Yes", ts, fileId, "", "", customerChatId, "Proof sent to staff group",
     ]);
   } else {
     const paySheetRow = payIdx + 1;
@@ -272,7 +268,6 @@ export async function updatePaymentProof(
   return true;
 }
 
-// Mark payment as Paid — called from inline button handler.
 export async function updateOrderPaid(
   invoiceNo: string,
   staffId: string,
@@ -281,12 +276,10 @@ export async function updateOrderPaid(
   const key = invoiceNo.trim().toUpperCase();
   let customerChatId: string | null = null;
 
-  // Update Orders: Payment Status (H=8) → Paid, Order Status (I=9) → Processing
   const orderRows = await getRows("Orders");
   const orderIdx = orderRows.findIndex(
     (r, i) => i > 0 && (r[0] ?? "").trim().toUpperCase() === key,
   );
-
   if (orderIdx !== -1) {
     const orderSheetRow = orderIdx + 1;
     await updateRow("Orders", orderSheetRow, ORDER_COL.paymentStatus, "Paid");
@@ -294,12 +287,10 @@ export async function updateOrderPaid(
     customerChatId = orderRows[orderIdx]?.[ORDER_COL.telegramChatId - 1] ?? null;
   }
 
-  // Also update Payments log if it exists
   const payRows = await getRows("Payments");
   const payIdx = payRows.findIndex(
     (r, i) => i > 0 && (r[1] ?? "").trim().toUpperCase() === key,
   );
-
   if (payIdx !== -1) {
     const paySheetRow = payIdx + 1;
     await updateRow("Payments", paySheetRow, 5, "Paid");
@@ -311,7 +302,6 @@ export async function updateOrderPaid(
   return customerChatId;
 }
 
-// Append "Invoice copy requested" note to Orders Notes column N (14).
 export async function logInvoiceCopyRequest(invoiceNo: string, ts: string): Promise<boolean> {
   const key = invoiceNo.trim().toUpperCase();
   const rows = await getRows("Orders");
@@ -319,13 +309,39 @@ export async function logInvoiceCopyRequest(invoiceNo: string, ts: string): Prom
     (r, i) => i > 0 && (r[0] ?? "").trim().toUpperCase() === key,
   );
   if (rowIdx === -1) return false;
-
   const existing = rows[rowIdx]?.[ORDER_COL.notes - 1] ?? "";
   const updated = existing
     ? `${existing}; Invoice copy requested ${ts}`
     : `Invoice copy requested ${ts}`;
   await updateRow("Orders", rowIdx + 1, ORDER_COL.notes, updated);
   return true;
+}
+
+// Append a Climate Voucher / CDC enquiry to the Enquiries sheet.
+export async function appendEnquiry(values: {
+  enquiryId: string;
+  dateCreated: string;
+  name: string;
+  phone: string;
+  telegramUsername: string;
+  enquiryType: string;
+  productLink: string;
+  voucherIntent: string;
+  message: string;
+}): Promise<void> {
+  await appendRow("Enquiries", [
+    values.enquiryId,
+    values.dateCreated,
+    values.name,
+    values.phone,
+    values.telegramUsername,
+    values.enquiryType,
+    values.productLink,
+    values.voucherIntent,
+    values.message,
+    "Open",
+    "",
+  ]);
 }
 
 export function generateId(prefix: string): string {
