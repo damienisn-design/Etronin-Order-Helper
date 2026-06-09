@@ -9,6 +9,8 @@ import {
   getOrderByInvoiceNo,
   getOrdersByPhone,
   logInvoiceCopyRequest,
+  markEnquiryResolved,
+  markTicketResolved,
   sgTimestamp,
   updateOrderPaid,
   updatePaymentProof,
@@ -70,7 +72,7 @@ const SPEAK_CATEGORIES = [
 // ── Keyboards ──────────────────────────────────────────────────────────────────
 const MAIN_MENU = Markup.keyboard([
   ["📤 Submit Payment Proof", "🔍 Check Order Status"],
-  ["📄 Request Invoice Copy", "🎟️ Climate / CDC Voucher Enquiry"],
+  ["📄 Request Invoice Copy", "🎟️ Climate Voucher Enquiry"],
   ["👨‍💼 Speak to Staff", "❓ FAQ / Common Questions"],
 ]).resize();
 
@@ -481,7 +483,7 @@ async function handleVoucher(ctx: Context, userId: number, text: string, session
       // Text product link entered
       setState(userId, "VOUCHER_INTENT", { voucherProduct: text.trim() });
       await ctx.reply(
-        `Are you planning to use a Climate Voucher or CDC Voucher for this purchase?`,
+        `Are you planning to use a *Climate Voucher* for this purchase?`,
         choiceKB(VOUCHER_INTENTS),
       );
       break;
@@ -597,7 +599,7 @@ async function submitVoucherEnquiry(
       name,
       phone,
       telegramUsername: telegramUser,
-      enquiryType: "Climate / CDC Voucher Enquiry",
+      enquiryType: "Climate Voucher Enquiry",
       productLink: productDisplay,
       voucherIntent,
       message: remarks || "No additional remarks",
@@ -606,7 +608,7 @@ async function submitVoucherEnquiry(
     const staffGroupId = process.env["STAFF_GROUP_CHAT_ID"];
     if (staffGroupId) {
       const staffMsg =
-        `🟢 *New Climate / CDC Voucher Enquiry*\n\n` +
+        `🟢 *New Climate Voucher Enquiry*\n\n` +
         `🎫 Enquiry ID: ${enquiryId}\n` +
         `👤 Customer: ${name}\n` +
         `📱 Phone: ${phone}\n` +
@@ -617,13 +619,20 @@ async function submitVoucherEnquiry(
         (remarks ? `*Remarks:*\n${remarks}\n\n` : "") +
         `*Action Required:*\nVerify stock, voucher eligibility, final price, and contact customer.`;
 
+      const resolveBtn = Markup.inlineKeyboard([
+        [Markup.button.callback("✅ Mark Resolved", `resolve_enq:${enquiryId}`)],
+      ]).reply_markup;
       if (photoId) {
         await ctx.telegram.sendPhoto(staffGroupId, photoId, {
           caption: staffMsg,
           parse_mode: "Markdown",
+          reply_markup: resolveBtn,
         });
       } else {
-        await ctx.telegram.sendMessage(staffGroupId, staffMsg, { parse_mode: "Markdown" });
+        await ctx.telegram.sendMessage(staffGroupId, staffMsg, {
+          parse_mode: "Markdown",
+          reply_markup: resolveBtn,
+        });
       }
     }
 
@@ -793,7 +802,12 @@ async function handleSpeakToStaff(ctx: Context, userId: number, text: string, se
           staffMsg += `📂 Category: ${category}\n`;
           staffMsg += `🗓 Time: ${ts}\n\n`;
           staffMsg += `*Message:*\n${text}`;
-          await ctx.telegram.sendMessage(staffGroupId, staffMsg, { parse_mode: "Markdown" });
+          await ctx.telegram.sendMessage(staffGroupId, staffMsg, {
+            parse_mode: "Markdown",
+            reply_markup: Markup.inlineKeyboard([
+              [Markup.button.callback("✅ Mark Resolved", `resolve_tkt:${ticketId}`)],
+            ]).reply_markup,
+          });
         }
 
         resetSession(userId);
@@ -863,7 +877,12 @@ async function handleNewCustomerFlow(
           await ctx.telegram.sendMessage(
             staffGroupId,
             `🆕 *New Customer Enquiry*\n\n🎫 Ticket: ${ticketId}\n👤 Name: ${d["ncName"] ?? ""}\n📱 Phone: ${d["ncPhone"] ?? ""}\n💬 Telegram: ${telegramUser}\n🗓 Time: ${ts}\n\n*Message:*\n${text}`,
-            { parse_mode: "Markdown" },
+            {
+              parse_mode: "Markdown",
+              reply_markup: Markup.inlineKeyboard([
+                [Markup.button.callback("✅ Mark Resolved", `resolve_tkt:${ticketId}`)],
+              ]).reply_markup,
+            },
           );
         }
 
@@ -936,7 +955,7 @@ export async function startBot() {
       // Customer uploaded a product screenshot instead of a link
       setState(userId, "VOUCHER_INTENT", { voucherProduct: "[Product screenshot]", voucherPhotoId: fileId });
       await ctx.reply(
-        `📷 Product screenshot received!\n\nAre you planning to use a Climate Voucher or CDC Voucher?`,
+        `📷 Product screenshot received!\n\nAre you planning to use a *Climate Voucher* for this purchase?`,
         choiceKB(VOUCHER_INTENTS),
       );
     } else {
@@ -1023,10 +1042,10 @@ export async function startBot() {
           );
           return;
 
-        case "🎟️ Climate / CDC Voucher Enquiry":
+        case "🎟️ Climate Voucher Enquiry":
           setState(userId, "VOUCHER_PRODUCT");
           await ctx.reply(
-            `🎟️ *Climate / CDC Voucher Enquiry*\n\nPlease send us the *product link* (URL) or upload a *screenshot* of the product you're interested in:`,
+            `🎟️ *Climate Voucher Enquiry*\n\nPlease send us the *product link* (URL) or upload a *screenshot* of the product you're interested in:`,
             { parse_mode: "Markdown", ...CANCEL_KB },
           );
           return;
@@ -1067,6 +1086,78 @@ export async function startBot() {
     if (session.state.startsWith("NEW_CUST_")) return handleNewCustomerFlow(ctx, userId, text, session);
 
     await sendMenu(ctx);
+  });
+
+  // ── Inline button: ✅ Mark Resolved (Staff Support tickets) ──────────────
+  bot.action(/^resolve_tkt:(.+)$/, async (ctx) => {
+    const ticketId = ctx.match[1]!;
+    const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
+    const ts = sgTimestamp();
+
+    try {
+      const found = await markTicketResolved(ticketId, staffId, ts);
+      if (!found) {
+        await ctx.answerCbQuery("⚠️ Ticket not found in sheet.");
+        return;
+      }
+
+      const msg = ctx.callbackQuery.message;
+      const suffix = `\n\n✅ *Resolved by ${staffId}*\n🗓 ${ts}`;
+      try {
+        if (msg && "text" in msg) {
+          await ctx.editMessageText(msg.text + suffix, {
+            parse_mode: "Markdown",
+            reply_markup: { inline_keyboard: [] },
+          });
+        } else if (msg && "caption" in msg) {
+          await ctx.editMessageCaption((msg.caption ?? "") + suffix, {
+            parse_mode: "Markdown",
+            reply_markup: { inline_keyboard: [] },
+          });
+        }
+      } catch { /* Non-fatal — message may be too old to edit */ }
+
+      await ctx.answerCbQuery(`✅ ${ticketId} marked as Resolved`);
+    } catch (err) {
+      logger.error({ err }, "Failed to mark ticket resolved");
+      await ctx.answerCbQuery("❌ Error updating — please try again.");
+    }
+  });
+
+  // ── Inline button: ✅ Mark Resolved (Voucher / Enquiries) ────────────────
+  bot.action(/^resolve_enq:(.+)$/, async (ctx) => {
+    const enquiryId = ctx.match[1]!;
+    const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
+    const ts = sgTimestamp();
+
+    try {
+      const found = await markEnquiryResolved(enquiryId, staffId, ts);
+      if (!found) {
+        await ctx.answerCbQuery("⚠️ Enquiry not found in sheet.");
+        return;
+      }
+
+      const msg = ctx.callbackQuery.message;
+      const suffix = `\n\n✅ *Resolved by ${staffId}*\n🗓 ${ts}`;
+      try {
+        if (msg && "text" in msg) {
+          await ctx.editMessageText(msg.text + suffix, {
+            parse_mode: "Markdown",
+            reply_markup: { inline_keyboard: [] },
+          });
+        } else if (msg && "caption" in msg) {
+          await ctx.editMessageCaption((msg.caption ?? "") + suffix, {
+            parse_mode: "Markdown",
+            reply_markup: { inline_keyboard: [] },
+          });
+        }
+      } catch { /* Non-fatal */ }
+
+      await ctx.answerCbQuery(`✅ ${enquiryId} marked as Resolved`);
+    } catch (err) {
+      logger.error({ err }, "Failed to mark enquiry resolved");
+      await ctx.answerCbQuery("❌ Error updating — please try again.");
+    }
   });
 
   // dropPendingUpdates prevents 409 Conflict on restarts
