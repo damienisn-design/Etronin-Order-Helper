@@ -26,3 +26,10 @@ externalPort = 80
 [[ports]]
 localPort = 8081
 externalPort = 8081
+
+[userenv]
+
+[userenv.shared]
+GOOGLE_SHEET_ID = "1XWV4oZU6okUcHh7yPa0BQnD7bFfo2Df7HhLMDD4YHY4"
+STAFF_GROUP_CHAT_ID = "-5100703183"
+WEBSITE_URL = "https://www.etroninhome.com.sg/"
