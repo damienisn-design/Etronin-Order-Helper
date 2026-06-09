@@ -1,0 +1,340 @@
+import { google } from "googleapis";
+
+const SHEET_ID = process.env["GOOGLE_SHEET_ID"];
+
+// Orders sheet column mapping:
+// A: Order ID        (1)
+// B: Date Created    (2)
+// C: Name            (3)
+// D: Phone           (4)
+// E: Address         (5)
+// F: Products        (6)
+// G: Total Amount    (7)
+// H: Payment Status  (8)
+// I: Order Status    (9)
+// J: Delivery Status (10)
+// K: Voucher Used    (11)
+// L: Voucher Amount  (12)
+// M: Telegram Chat ID(13)
+// N: Notes           (14)
+const ORDER_COL = {
+  orderId: 1,
+  dateCreated: 2,
+  name: 3,
+  phone: 4,
+  address: 5,
+  products: 6,
+  totalAmount: 7,
+  paymentStatus: 8,
+  orderStatus: 9,
+  deliveryStatus: 10,
+  voucherUsed: 11,
+  voucherAmount: 12,
+  telegramChatId: 13,
+  notes: 14,
+};
+
+function getAuth() {
+  const raw = process.env["GOOGLE_SERVICE_ACCOUNT_JSON"];
+  if (!raw) throw new Error("GOOGLE_SERVICE_ACCOUNT_JSON secret is not set");
+  const credentials = JSON.parse(raw) as object;
+  return new google.auth.GoogleAuth({
+    credentials,
+    scopes: ["https://www.googleapis.com/auth/spreadsheets"],
+  });
+}
+
+function getSheetsClient() {
+  const auth = getAuth();
+  return google.sheets({ version: "v4", auth });
+}
+
+function columnToLetter(colIndex: number): string {
+  let col = colIndex;
+  let letter = "";
+  while (col > 0) {
+    const rem = (col - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    col = Math.floor((col - 1) / 26);
+  }
+  return letter;
+}
+
+function stripCurrencySymbol(value: string | undefined): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "";
+  return raw.replace(/^S\$\s*/i, "");
+}
+
+export async function appendRow(sheetName: string, values: string[]) {
+  if (!SHEET_ID) throw new Error("GOOGLE_SHEET_ID is not set");
+  const sheets = getSheetsClient();
+  await sheets.spreadsheets.values.append({
+    spreadsheetId: SHEET_ID,
+    range: `${sheetName}!A1`,
+    valueInputOption: "USER_ENTERED",
+    requestBody: { values: [values] },
+  });
+}
+
+export async function getRows(sheetName: string): Promise<string[][]> {
+  if (!SHEET_ID) throw new Error("GOOGLE_SHEET_ID is not set");
+  const sheets = getSheetsClient();
+  const response = await sheets.spreadsheets.values.get({
+    spreadsheetId: SHEET_ID,
+    range: `${sheetName}!A:Z`,
+  });
+  return (response.data.values as string[][] | null) ?? [];
+}
+
+export async function updateRow(
+  sheetName: string,
+  rowIndex: number,
+  colIndex: number,
+  value: string,
+) {
+  if (!SHEET_ID) throw new Error("GOOGLE_SHEET_ID is not set");
+  const sheets = getSheetsClient();
+  const col = columnToLetter(colIndex);
+  await sheets.spreadsheets.values.update({
+    spreadsheetId: SHEET_ID,
+    range: `${sheetName}!${col}${rowIndex}`,
+    valueInputOption: "USER_ENTERED",
+    requestBody: { values: [[value]] },
+  });
+}
+
+// ── Sheet initialisation ───────────────────────────────────────────────────────
+
+export async function ensureSheetHeaders() {
+  if (!SHEET_ID) return;
+  const sheets = getSheetsClient();
+
+  const sheetDefs: Record<string, string[]> = {
+    Orders: [
+      "Order ID",
+      "Date Created",
+      "Name",
+      "Phone",
+      "Address",
+      "Products",
+      "Total Amount",
+      "Payment Status",
+      "Order Status",
+      "Delivery Status",
+      "Voucher Used",
+      "Voucher Amount",
+      "Telegram Chat ID",
+      "Notes",
+    ],
+    Payments: [
+      "Payment ID",
+      "Order ID",
+      "Payment Method",
+      "Amount Paid",
+      "Payment Status",
+      "Proof Submitted",
+      "Proof Submitted Date",
+      "Proof File ID",
+      "Staff Verified By",
+      "Staff Verified Date",
+      "Customer Chat ID",
+      "Remarks",
+    ],
+    "Staff Support": [
+      "Ticket ID",
+      "Date",
+      "Name",
+      "Phone",
+      "Category",
+      "Message",
+      "Photo",
+      "Status",
+    ],
+  };
+
+  const meta = await sheets.spreadsheets.get({ spreadsheetId: SHEET_ID });
+  const existingTitles = new Set(
+    (meta.data.sheets ?? []).map((s) => s.properties?.title ?? ""),
+  );
+
+  const addRequests = Object.keys(sheetDefs)
+    .filter((name) => !existingTitles.has(name))
+    .map((title) => ({ addSheet: { properties: { title } } }));
+
+  if (addRequests.length > 0) {
+    await sheets.spreadsheets.batchUpdate({
+      spreadsheetId: SHEET_ID,
+      requestBody: { requests: addRequests },
+    });
+  }
+
+  for (const [name, headers] of Object.entries(sheetDefs)) {
+    const rows = await getRows(name);
+    if (rows.length === 0) {
+      await appendRow(name, headers);
+    }
+  }
+}
+
+// ── Order helpers ──────────────────────────────────────────────────────────────
+
+export interface OrderSummary {
+  invoiceNo: string;
+  customerName: string;
+  phone: string;
+  address: string;
+  products: string;
+  totalAmount: string;
+  paymentStatus: string;
+  orderStatus: string;
+  deliveryStatus: string;
+  voucherUsed: string;
+  voucherAmount: string;
+  telegramChatId: string;
+  notes: string;
+}
+
+export async function getOrderByInvoiceNo(invoiceNo: string): Promise<OrderSummary | null> {
+  const rows = await getRows("Orders");
+  const key = invoiceNo.trim().toUpperCase();
+  const row = rows.slice(1).find((r) => (r[0] ?? "").trim().toUpperCase() === key);
+  if (!row) return null;
+
+  return {
+    invoiceNo: row[ORDER_COL.orderId - 1] ?? "",
+    customerName: row[ORDER_COL.name - 1] ?? "",
+    phone: row[ORDER_COL.phone - 1] ?? "",
+    address: row[ORDER_COL.address - 1] ?? "",
+    products: row[ORDER_COL.products - 1] ?? "",
+    totalAmount: stripCurrencySymbol(row[ORDER_COL.totalAmount - 1]),
+    paymentStatus: row[ORDER_COL.paymentStatus - 1] ?? "",
+    orderStatus: row[ORDER_COL.orderStatus - 1] ?? "",
+    deliveryStatus: row[ORDER_COL.deliveryStatus - 1] ?? "",
+    voucherUsed: row[ORDER_COL.voucherUsed - 1] ?? "",
+    voucherAmount: row[ORDER_COL.voucherAmount - 1] ?? "",
+    telegramChatId: row[ORDER_COL.telegramChatId - 1] ?? "",
+    notes: row[ORDER_COL.notes - 1] ?? "",
+  };
+}
+
+export async function updatePaymentProof(
+  invoiceNo: string,
+  fileId: string,
+  ts: string,
+  customerChatId: string,
+): Promise<boolean> {
+  const key = invoiceNo.trim().toUpperCase();
+  const STATUS = "Payment Proof Submitted - Awaiting Verification";
+
+  const orderRows = await getRows("Orders");
+  const orderIdx = orderRows.findIndex(
+    (r, i) => i > 0 && (r[0] ?? "").trim().toUpperCase() === key,
+  );
+  if (orderIdx === -1) return false;
+
+  const orderSheetRow = orderIdx + 1;
+  // Update Payment Status (col H = 8) and Telegram Chat ID (col M = 13)
+  await updateRow("Orders", orderSheetRow, ORDER_COL.paymentStatus, STATUS);
+  await updateRow("Orders", orderSheetRow, ORDER_COL.telegramChatId, customerChatId);
+
+  // Keep a separate Payments log
+  const payRows = await getRows("Payments");
+  const payIdx = payRows.findIndex(
+    (r, i) => i > 0 && (r[1] ?? "").trim().toUpperCase() === key,
+  );
+
+  if (payIdx === -1) {
+    await appendRow("Payments", [
+      generateId("PAY"),
+      key,
+      "PayNow / Bank Transfer",
+      orderRows[orderIdx]?.[ORDER_COL.totalAmount - 1] ?? "",
+      STATUS,
+      "Yes",
+      ts,
+      fileId,
+      "",
+      "",
+      customerChatId,
+      "Proof sent to staff group",
+    ]);
+  } else {
+    const paySheetRow = payIdx + 1;
+    await updateRow("Payments", paySheetRow, 5, STATUS);
+    await updateRow("Payments", paySheetRow, 6, "Yes");
+    await updateRow("Payments", paySheetRow, 7, ts);
+    await updateRow("Payments", paySheetRow, 8, fileId);
+    await updateRow("Payments", paySheetRow, 11, customerChatId);
+    await updateRow("Payments", paySheetRow, 12, "Proof sent to staff group");
+  }
+
+  return true;
+}
+
+// Mark payment as Paid — called from inline button handler.
+export async function updateOrderPaid(
+  invoiceNo: string,
+  staffId: string,
+  ts: string,
+): Promise<string | null> {
+  const key = invoiceNo.trim().toUpperCase();
+  let customerChatId: string | null = null;
+
+  // Update Orders: Payment Status (H=8) → Paid, Order Status (I=9) → Processing
+  const orderRows = await getRows("Orders");
+  const orderIdx = orderRows.findIndex(
+    (r, i) => i > 0 && (r[0] ?? "").trim().toUpperCase() === key,
+  );
+
+  if (orderIdx !== -1) {
+    const orderSheetRow = orderIdx + 1;
+    await updateRow("Orders", orderSheetRow, ORDER_COL.paymentStatus, "Paid");
+    await updateRow("Orders", orderSheetRow, ORDER_COL.orderStatus, "Processing");
+    customerChatId = orderRows[orderIdx]?.[ORDER_COL.telegramChatId - 1] ?? null;
+  }
+
+  // Also update Payments log if it exists
+  const payRows = await getRows("Payments");
+  const payIdx = payRows.findIndex(
+    (r, i) => i > 0 && (r[1] ?? "").trim().toUpperCase() === key,
+  );
+
+  if (payIdx !== -1) {
+    const paySheetRow = payIdx + 1;
+    await updateRow("Payments", paySheetRow, 5, "Paid");
+    await updateRow("Payments", paySheetRow, 9, staffId);
+    await updateRow("Payments", paySheetRow, 10, ts);
+    customerChatId = customerChatId ?? payRows[payIdx]?.[10] ?? null;
+  }
+
+  return customerChatId;
+}
+
+// Append "Invoice copy requested" note to Orders Notes column N (14).
+export async function logInvoiceCopyRequest(invoiceNo: string, ts: string): Promise<boolean> {
+  const key = invoiceNo.trim().toUpperCase();
+  const rows = await getRows("Orders");
+  const rowIdx = rows.findIndex(
+    (r, i) => i > 0 && (r[0] ?? "").trim().toUpperCase() === key,
+  );
+  if (rowIdx === -1) return false;
+
+  const existing = rows[rowIdx]?.[ORDER_COL.notes - 1] ?? "";
+  const updated = existing
+    ? `${existing}; Invoice copy requested ${ts}`
+    : `Invoice copy requested ${ts}`;
+  await updateRow("Orders", rowIdx + 1, ORDER_COL.notes, updated);
+  return true;
+}
+
+export function generateId(prefix: string): string {
+  const now = new Date();
+  const date = now.toISOString().slice(0, 10).replace(/-/g, "");
+  const rand = Math.floor(100 + Math.random() * 900);
+  return `${prefix}-${date}-${rand}`;
+}
+
+export function sgTimestamp(): string {
+  return new Date().toLocaleString("en-SG", { timeZone: "Asia/Singapore" });
+}
