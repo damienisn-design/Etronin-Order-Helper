@@ -345,6 +345,22 @@ export async function appendEnquiry(values: {
   ]);
 }
 
+// Log a payment reminder in the order's Notes column.
+export async function logReminderSent(
+  invoiceNo: string,
+  staffId: string,
+  ts: string,
+): Promise<void> {
+  const key = invoiceNo.trim().toUpperCase();
+  const rows = await getRows("Orders");
+  const idx = rows.findIndex((r, i) => i > 0 && (r[0] ?? "").trim().toUpperCase() === key);
+  if (idx === -1) return;
+  const existing = (rows[idx]?.[ORDER_COL.notes - 1] ?? "").trim();
+  const entry = `Reminder sent by ${staffId} on ${ts}`;
+  const updated = existing ? `${existing}; ${entry}` : entry;
+  await updateRow("Orders", idx + 1, ORDER_COL.notes, updated);
+}
+
 // Mark a Staff Support ticket as Resolved.
 // Staff Support cols: 1=Ticket ID … 8=Status, 9=Resolved By, 10=Resolved Date
 export async function markTicketResolved(

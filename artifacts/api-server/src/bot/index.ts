@@ -9,6 +9,7 @@ import {
   getOrderByInvoiceNo,
   getOrdersByPhone,
   logInvoiceCopyRequest,
+  logReminderSent,
   markEnquiryResolved,
   markTicketResolved,
   sgTimestamp,
@@ -184,7 +185,28 @@ async function handleStaffLookup(ctx: Context, userId: number, text: string) {
     msg += `💵 *Voucher Amount:* ${money(order.voucherAmount)}\n`;
   }
   msg += `📝 *Notes:* ${safe(order.notes, "None")}\n`;
+
+  const awaitingPayment = (order.paymentStatus ?? "").toLowerCase().includes("awaiting");
+  const hasTelegramId = !!(order.telegramChatId ?? "").trim();
+
+  // Send card with main menu, then offer reminder button if eligible
   await ctx.reply(msg, { parse_mode: "Markdown", ...MAIN_MENU });
+
+  if (awaitingPayment && hasTelegramId) {
+    const alreadySent = (order.notes ?? "").includes("Reminder sent");
+    const label = alreadySent
+      ? "⏰ Send Another Payment Reminder"
+      : "⏰ Send Payment Reminder";
+    await ctx.reply(
+      `💡 This order is *awaiting payment* and the customer has Telegram linked.${alreadySent ? "\n_(A reminder was previously sent — see Notes above)_" : ""}`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: Markup.inlineKeyboard([
+          [Markup.button.callback(label, `remind:${order.invoiceNo}`)],
+        ]).reply_markup,
+      },
+    );
+  }
 }
 
 // ── CHECK ORDER STATUS ─────────────────────────────────────────────────────────
@@ -1086,6 +1108,51 @@ export async function startBot() {
     if (session.state.startsWith("NEW_CUST_")) return handleNewCustomerFlow(ctx, userId, text, session);
 
     await sendMenu(ctx);
+  });
+
+  // ── Inline button: ⏰ Send Payment Reminder ──────────────────────────────
+  bot.action(/^remind:(.+)$/, async (ctx) => {
+    const invoiceNo = ctx.match[1]!;
+    const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
+    const ts = sgTimestamp();
+
+    let order: OrderSummary | null = null;
+    try { order = await getOrderByInvoiceNo(invoiceNo); } catch {}
+
+    if (!order) {
+      await ctx.answerCbQuery("⚠️ Order not found.");
+      return;
+    }
+    if (!order.telegramChatId?.trim()) {
+      await ctx.answerCbQuery("⚠️ Customer has no Telegram linked — cannot send reminder.");
+      return;
+    }
+
+    const reminderMsg =
+      `⏰ *Payment Reminder — Etronin Home*\n\n` +
+      `Hi ${safe(order.customerName)}! 👋\n\n` +
+      `This is a friendly reminder that your order *\`${invoiceNo}\`* is still awaiting payment.\n\n` +
+      (order.products ? `🛒 *Products:* ${safe(order.products)}\n` : "") +
+      `💰 *Total Amount:* ${money(order.totalAmount)}\n\n` +
+      `Please make payment and tap *📤 Submit Payment Proof* to upload your screenshot.\n\n` +
+      `If you have any questions, tap *👨‍💼 Speak to Staff*. Thank you! 🙏`;
+
+    try {
+      await ctx.telegram.sendMessage(order.telegramChatId, reminderMsg, { parse_mode: "Markdown" });
+      await logReminderSent(invoiceNo, staffId, ts);
+
+      try {
+        await ctx.editMessageText(
+          `⏰ *Payment reminder sent*\n\n👤 Customer: ${safe(order.customerName)}\n🔖 Order: ${invoiceNo}\n🗓 Sent by ${staffId} at ${ts}`,
+          { parse_mode: "Markdown", reply_markup: { inline_keyboard: [] } },
+        );
+      } catch { /* Non-fatal */ }
+
+      await ctx.answerCbQuery(`✅ Reminder sent to ${safe(order.customerName)}`);
+    } catch (err) {
+      logger.error({ err }, "Failed to send payment reminder");
+      await ctx.answerCbQuery("❌ Could not send — customer may not have started the bot.");
+    }
   });
 
   // ── Inline button: ✅ Mark Resolved (Staff Support tickets) ──────────────
