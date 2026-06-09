@@ -121,6 +121,54 @@ function formatOrderCard(order: OrderSummary): string {
   return msg;
 }
 
+// ── Staff access control ───────────────────────────────────────────────────────
+// Set STAFF_USER_IDS as a comma-separated list of Telegram user IDs in secrets.
+// Example: "123456789,987654321"
+function isStaff(userId: number): boolean {
+  const raw = process.env["STAFF_USER_IDS"] ?? "";
+  if (!raw.trim()) return false;
+  return raw
+    .split(",")
+    .map((id) => id.trim())
+    .includes(String(userId));
+}
+
+// ── Staff order lookup ─────────────────────────────────────────────────────────
+async function handleStaffLookup(ctx: Context, userId: number, text: string) {
+  const invNo = text.trim().toUpperCase();
+  let order: OrderSummary | null = null;
+  try { order = await getOrderByInvoiceNo(invNo); } catch {}
+
+  resetSession(userId);
+
+  if (!order) {
+    await ctx.reply(
+      `❌ *Order not found*\n\nNo order with ID \`${invNo}\` exists in the sheet.\n\nCheck the ID and try \`/staff\` again.`,
+      { parse_mode: "Markdown", ...MAIN_MENU },
+    );
+    return;
+  }
+
+  // Staff see all fields — same set the customer sees plus no hiding of anything
+  let msg = `🔍 *Staff Order Lookup*\n\n`;
+  msg += `🔖 *Order ID:* \`${safe(order.invoiceNo)}\`\n`;
+  msg += `👤 *Name:* ${safe(order.customerName)}\n`;
+  msg += `📱 *Phone:* ${safe(order.phone)}\n`;
+  if (order.address) msg += `🏠 *Address:* ${safe(order.address)}\n`;
+  if (order.products) msg += `🛒 *Products:* ${safe(order.products)}\n`;
+  msg += `💰 *Total Amount:* ${money(order.totalAmount)}\n`;
+  msg += `📌 *Payment Status:* ${safe(order.paymentStatus)}\n`;
+  msg += `📦 *Order Status:* ${safe(order.orderStatus, "Not set")}\n`;
+  msg += `🚚 *Delivery Status:* ${safe(order.deliveryStatus, "Not set")}\n`;
+  if (order.voucherUsed) msg += `🎟️ *Voucher Used:* ${safe(order.voucherUsed)}\n`;
+  if (order.voucherAmount && order.voucherAmount !== "0") {
+    msg += `💵 *Voucher Amount:* ${money(order.voucherAmount)}\n`;
+  }
+  msg += `📝 *Notes:* ${safe(order.notes, "None")}\n`;
+
+  await ctx.reply(msg, { parse_mode: "Markdown", ...MAIN_MENU });
+}
+
 // ── Flow handlers ──────────────────────────────────────────────────────────────
 
 async function handleOrderStatus(ctx: Context, userId: number, text: string) {
@@ -537,6 +585,21 @@ export async function startBot() {
     await sendMenu(ctx);
   });
 
+  // /staff command — restricted to users listed in STAFF_USER_IDS secret
+  bot.command("staff", async (ctx) => {
+    const userId = ctx.from.id;
+    if (!isStaff(userId)) {
+      await ctx.reply("⛔ You are not authorised to use this command.");
+      return;
+    }
+    resetSession(userId);
+    setState(userId, "STAFF_LOOKUP_ID");
+    await ctx.reply(
+      `🔍 *Staff Order Lookup*\n\nEnter the *Order ID / Invoice ID* to look up:`,
+      { parse_mode: "Markdown", ...CANCEL_KB },
+    );
+  });
+
   // Photo handler — payment proof screenshots
   bot.on(message("photo"), async (ctx) => {
     const userId = ctx.from.id;
@@ -651,6 +714,7 @@ export async function startBot() {
       }
     }
 
+    if (session.state === "STAFF_LOOKUP_ID") return handleStaffLookup(ctx, userId, text);
     if (session.state.startsWith("PAY_PROOF")) return handlePayProof(ctx, userId, text, session);
     if (session.state === "ORDER_STATUS_INPUT") return handleOrderStatus(ctx, userId, text);
     if (session.state === "INVOICE_COPY_INPUT") return handleInvoiceCopy(ctx, userId, text);
