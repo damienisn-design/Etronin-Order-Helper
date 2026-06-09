@@ -127,7 +127,8 @@ export async function ensureSheetHeaders() {
       "Message", "Status", "Staff Remarks",
     ],
     "Staff Support": [
-      "Ticket ID", "Date", "Name", "Phone", "Category", "Message", "Photo", "Status",
+      "Ticket ID", "Date", "Name", "Phone", "Category", "Message", "Photo",
+      "Status", "Resolved By", "Resolved Date",
     ],
   };
 
@@ -342,6 +343,39 @@ export async function appendEnquiry(values: {
     "Open",
     "",
   ]);
+}
+
+// Mark a Staff Support ticket as Resolved.
+// Staff Support cols: 1=Ticket ID … 8=Status, 9=Resolved By, 10=Resolved Date
+export async function markTicketResolved(
+  ticketId: string,
+  staffId: string,
+  ts: string,
+): Promise<boolean> {
+  const rows = await getRows("Staff Support");
+  const idx = rows.findIndex((r, i) => i > 0 && (r[0] ?? "").trim() === ticketId);
+  if (idx === -1) return false;
+  const rowNum = idx + 1;
+  await updateRow("Staff Support", rowNum, 8, "Resolved");
+  await updateRow("Staff Support", rowNum, 9, staffId);
+  await updateRow("Staff Support", rowNum, 10, ts);
+  return true;
+}
+
+// Mark an Enquiry as Resolved.
+// Enquiries cols: 1=Enquiry ID … 10=Status, 11=Staff Remarks
+export async function markEnquiryResolved(
+  enquiryId: string,
+  staffId: string,
+  ts: string,
+): Promise<boolean> {
+  const rows = await getRows("Enquiries");
+  const idx = rows.findIndex((r, i) => i > 0 && (r[0] ?? "").trim() === enquiryId);
+  if (idx === -1) return false;
+  const rowNum = idx + 1;
+  await updateRow("Enquiries", rowNum, 10, "Resolved");
+  await updateRow("Enquiries", rowNum, 11, `Resolved by ${staffId} on ${ts}`);
+  return true;
 }
 
 export function generateId(prefix: string): string {

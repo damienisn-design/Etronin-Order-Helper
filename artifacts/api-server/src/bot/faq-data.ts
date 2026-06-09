@@ -14,7 +14,7 @@ export const FAQ_TOPICS = [
   "🚚 Delivery Timeframe",
   "🔧 Installation",
   "💳 Payment Methods",
-  "🌿 Climate / CDC Voucher",
+  "🌿 Climate Voucher",
   "🛡️ Warranty",
   "🔄 Returns & Exchange",
 ];
@@ -39,16 +39,15 @@ export const FAQ_ANSWERS: Record<string, string> = {
     `We accept the following:\n\n` +
     `• 💳 *PayNow / Bank Transfer* — Transfer to our UEN/account, then upload screenshot via bot\n` +
     `• 💵 *Cash on Delivery* — Pay in cash when your item arrives\n` +
-    `• 🌿 *Climate / CDC Voucher on Delivery* — Scanned by our team at delivery\n` +
+    `• 🌿 *Climate Voucher on Delivery* — Scanned by our team at delivery\n` +
     `• 🏪 *Card Payment at Showroom* — Visit us in-store\n\n` +
     `After making PayNow/bank transfer, use *📤 Submit Payment Proof* to upload your screenshot.`,
 
-  "🌿 Climate / CDC Voucher":
-    `*Climate & CDC Vouchers*\n\n` +
-    `*Climate Voucher* — Up to *S$300 off* energy-efficient air-conditioners (3-tick and above)\n\n` +
-    `*CDC Voucher* — Community Development Council vouchers accepted for eligible products\n\n` +
+  "🌿 Climate Voucher":
+    `*Climate Voucher*\n\n` +
+    `The Climate Voucher scheme provides up to *S$300 off* energy-efficient air-conditioners with a *3-tick NEA rating or above*.\n\n` +
     `Our staff will verify voucher eligibility and guide you through the process at delivery.\n\n` +
-    `Tap *🎟️ Climate / CDC Voucher Enquiry* on the main menu to submit a product enquiry and check eligibility.`,
+    `Tap *🎟️ Climate Voucher Enquiry* on the main menu to submit a product enquiry and check eligibility.`,
 
   "🛡️ Warranty":
     `*Warranty*\n\n` +
@@ -65,7 +64,6 @@ export const FAQ_ANSWERS: Record<string, string> = {
 
 export const VOUCHER_INTENTS = [
   "🌿 Climate Voucher",
-  "🏘️ CDC Voucher",
   "🤔 Not sure yet",
   "❌ Not using a voucher",
 ];
