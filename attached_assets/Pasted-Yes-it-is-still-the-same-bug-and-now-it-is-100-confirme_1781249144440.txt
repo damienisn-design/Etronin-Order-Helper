@@ -1,0 +1,150 @@
+Yes, it is **still the same bug**, and now it is 100% confirmed.
+
+The new details:
+
+```text
+Name: sigam smegger
+Phone: 98809090
+```
+
+are being used only for that **one ticket**, but they are **not replacing the saved previous customer details**.
+
+So the bot still keeps pulling:
+
+```text
+Tan Wei Ming
+91234567
+```
+
+This means the “previous details” function is probably reading from an old row in Google Sheets, or from a hardcoded/default test record.
+
+Send Claude this stronger prompt:
+
+The previous details update bug is still not fixed. Please debug the actual data source used by “We found your previous details”.
+
+Current test:
+
+User clicks:
+Speak to Staff → I don’t have an Order ID
+
+Bot shows:
+Name: Tan Wei Ming
+Phone: 91234567
+
+User clicks:
+Update my details
+
+User enters:
+Name: sigam smegger
+Phone: 98809090
+
+Bot creates ticket successfully:
+TKT-20260612-823
+
+Then user clicks again:
+Speak to Staff → I don’t have an Order ID
+
+Bot still shows:
+Name: Tan Wei Ming
+Phone: 91234567
+
+This proves the updated details are only being saved into the ticket, but the saved customer profile / previous details record is not being updated.
+
+Please find the exact function that sends this message:
+
+“We found your previous details:
+Name: ...
+Phone: ...
+Are these still correct?”
+
+Then fix the data source used by that function.
+
+Required fix:
+
+1. Add debug logs
+   Log the following whenever “I don’t have an Order ID” is clicked:
+
+* Telegram user ID
+* Telegram username
+* The sheet/tab being searched for previous details
+* The row found
+* The name and phone returned
+* Whether multiple rows exist for this Telegram user ID
+
+2. Previous details must be searched by Telegram user ID
+   Do not search previous details by random old ticket, name, phone, or first matching row.
+
+Correct lookup priority:
+
+* Find customer profile by Telegram user ID
+* If multiple records exist for the same Telegram user ID, use the newest record based on Last Updated / Created Timestamp
+* Never return the oldest row first
+
+3. Update the customer profile when details are changed
+   When the user enters a new name and phone after tapping “Update my details”, update the saved profile linked to their Telegram user ID.
+
+If profile row exists:
+
+* Overwrite Name
+* Overwrite Phone
+* Update Last Updated timestamp
+
+If profile row does not exist:
+
+* Create a new profile row with Telegram user ID, Name, Phone, Created Timestamp, Last Updated
+
+4. Do not only save details in the ticket
+   The ticket can store:
+   Name: sigam smegger
+   Phone: 98809090
+
+But the customer profile must also be updated to:
+Name: sigam smegger
+Phone: 98809090
+
+5. Clear or overwrite session cache
+   After updating details, immediately update the active session:
+   session.customerName = "sigam smegger"
+   session.customerPhone = "98809090"
+
+Do not keep:
+session.customerName = "Tan Wei Ming"
+session.customerPhone = "91234567"
+
+6. Remove any hardcoded test data
+   Search the whole codebase for:
+
+* Tan Wei Ming
+* 91234567
+
+If these values are hardcoded anywhere, remove them. They should not appear unless they are from real test data in Google Sheets.
+
+Expected final behaviour:
+
+First time:
+Bot shows old details:
+Tan Wei Ming / 91234567
+
+User updates:
+sigam smegger / 98809090
+
+Bot confirms:
+“Your details have been updated:
+Name: sigam smegger
+Phone: 98809090”
+
+Second time:
+Speak to Staff → I don’t have an Order ID
+
+Bot must show:
+Name: sigam smegger
+Phone: 98809090
+
+It must not show Tan Wei Ming again.
+
+Important:
+Please do not just patch the message. Fix the underlying saved customer profile lookup and update logic.
+
+Also tell Claude this simple sentence:
+
+**“The bug is not ticket creation. The bug is the customer profile lookup/update.”**

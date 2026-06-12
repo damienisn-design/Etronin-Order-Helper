@@ -15,6 +15,7 @@ import {
   sgTimestamp,
   updateOrderPaid,
   updatePaymentProof,
+  upsertCustomerProfile,
   type OrderSummary,
 } from "./sheets.js";
 import { FAQ_ANSWERS, FAQ_TOPICS } from "./faq-data.js";
@@ -348,6 +349,7 @@ async function handleOrderStatus(ctx: Context, userId: number, text: string, ses
       const name = session.data["noOrderName"] ?? "Not provided";
       const phone = text.trim();
       try {
+        await upsertCustomerProfile(String(userId), name, phone, sgTimestamp());
         const ticketId = await sendManualCheckToStaff(
           ctx, userId,
           "Check Order Status",
@@ -469,6 +471,7 @@ async function handleInvoiceCopy(ctx: Context, userId: number, text: string, ses
       const name = session.data["noOrderName"] ?? "Not provided";
       const phone = text.trim();
       try {
+        await upsertCustomerProfile(String(userId), name, phone, sgTimestamp());
         const ticketId = await sendManualCheckToStaff(
           ctx, userId,
           "Request Invoice Copy",
@@ -616,7 +619,10 @@ async function handlePayProof(ctx: Context, userId: number, text: string, sessio
         await ctx.reply("❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).", CANCEL_KB);
         return;
       }
-      setState(userId, "PAY_PROOF_NO_ORDER_PHOTO", { noOrderPhone: text.trim() });
+      const phone = text.trim();
+      const name = session.data["noOrderName"] ?? "";
+      try { await upsertCustomerProfile(String(userId), name, phone, sgTimestamp()); } catch {}
+      setState(userId, "PAY_PROOF_NO_ORDER_PHOTO", { noOrderPhone: phone });
       await ctx.reply(
         `✅ Details saved.\n\nNow please upload your *PayNow / Bank Transfer screenshot*: 📸`,
         { parse_mode: "Markdown", ...CANCEL_KB },
@@ -791,7 +797,10 @@ async function handleVoucher(ctx: Context, userId: number, text: string, session
         await ctx.reply("❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).", CANCEL_KB);
         return;
       }
-      setState(userId, "VOUCHER_REMARKS", { voucherPhone: text.trim() });
+      const voucherPhone = text.trim();
+      const voucherName = session.data["voucherName"] ?? "";
+      try { await upsertCustomerProfile(String(userId), voucherName, voucherPhone, sgTimestamp()); } catch {}
+      setState(userId, "VOUCHER_REMARKS", { voucherPhone });
       await ctx.reply(
         `📝 Any *remarks or additional details*? (e.g. delivery area, preferred timing, questions)`,
         { parse_mode: "Markdown", ...SKIP_CANCEL_KB },
@@ -991,7 +1000,10 @@ async function handleSpeakToStaff(ctx: Context, userId: number, text: string, se
         await ctx.reply("❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).", CANCEL_KB);
         return;
       }
-      setState(userId, "SPEAK_CATEGORY", { speakPhone: text.trim() });
+      const speakPhone = text.trim();
+      const speakName = session.data["speakName"] ?? "";
+      try { await upsertCustomerProfile(String(userId), speakName, speakPhone, sgTimestamp()); } catch {}
+      setState(userId, "SPEAK_CATEGORY", { speakPhone });
       await ctx.reply(`What is your issue about?`, choiceKB(SPEAK_CATEGORIES));
       break;
     }
