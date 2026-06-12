@@ -116,6 +116,9 @@ export async function ensureSheetHeaders() {
       "Products", "Total Amount", "Payment Status", "Order Status",
       "Delivery Status", "Voucher Used", "Voucher Amount", "Telegram Chat ID", "Notes",
     ],
+    "Customer Profiles": [
+      "Telegram Chat ID", "Name", "Phone", "Last Updated",
+    ],
     Payments: [
       "Payment ID", "Order ID", "Payment Method", "Amount Paid", "Payment Status",
       "Proof Submitted", "Proof Submitted Date", "Proof File ID",
@@ -211,19 +214,70 @@ export async function getOrdersByPhone(phone: string): Promise<OrderSummary[]> {
     .map(rowToOrderSummary);
 }
 
-// Look up the most recent name + phone for a given Telegram Chat ID.
+// Customer Profiles sheet column mapping:
+// A (1): Telegram Chat ID
+// B (2): Name
+// C (3): Phone
+// D (4): Last Updated
+const PROFILE_COL = { chatId: 1, name: 2, phone: 3, lastUpdated: 4 };
+
+// Look up saved name + phone for a Telegram Chat ID.
+// Priority: Customer Profiles sheet (source of truth) → Orders sheet (legacy fallback).
 export async function getCustomerByTelegramId(
   chatId: string,
 ): Promise<{ name: string; phone: string } | null> {
+  const trimId = chatId.trim();
+
+  // 1. Check Customer Profiles (most recent / updated by the user themselves)
+  try {
+    const profileRows = await getRows("Customer Profiles");
+    const profileMatch = [...profileRows.slice(1)]
+      .reverse()
+      .find((r) => (r[PROFILE_COL.chatId - 1] ?? "").trim() === trimId);
+    if (profileMatch) {
+      const name = (profileMatch[PROFILE_COL.name - 1] ?? "").trim();
+      const phone = (profileMatch[PROFILE_COL.phone - 1] ?? "").trim();
+      if (name && phone) return { name, phone };
+    }
+  } catch { /* Fall through to Orders */ }
+
+  // 2. Fallback: Orders sheet (for customers who submitted payment proof previously)
   const rows = await getRows("Orders");
   const match = [...rows.slice(1)]
     .reverse()
-    .find((r) => (r[ORDER_COL.telegramChatId - 1] ?? "").trim() === chatId);
+    .find((r) => (r[ORDER_COL.telegramChatId - 1] ?? "").trim() === trimId);
   if (!match) return null;
   const name = (match[ORDER_COL.name - 1] ?? "").trim();
   const phone = (match[ORDER_COL.phone - 1] ?? "").trim();
   if (!name || !phone) return null;
   return { name, phone };
+}
+
+// Create or update the customer's profile in the Customer Profiles sheet.
+// If a row already exists for this Telegram Chat ID, overwrite Name, Phone, Last Updated.
+// If not, append a new row.
+export async function upsertCustomerProfile(
+  chatId: string,
+  name: string,
+  phone: string,
+  ts: string,
+): Promise<void> {
+  if (!SHEET_ID) throw new Error("GOOGLE_SHEET_ID is not set");
+  const trimId = chatId.trim();
+  const rows = await getRows("Customer Profiles");
+  const idx = rows.findIndex(
+    (r, i) => i > 0 && (r[PROFILE_COL.chatId - 1] ?? "").trim() === trimId,
+  );
+  if (idx !== -1) {
+    // Existing row — overwrite name, phone, last updated
+    const sheetRow = idx + 1;
+    await updateRow("Customer Profiles", sheetRow, PROFILE_COL.name, name);
+    await updateRow("Customer Profiles", sheetRow, PROFILE_COL.phone, phone);
+    await updateRow("Customer Profiles", sheetRow, PROFILE_COL.lastUpdated, ts);
+  } else {
+    // New row
+    await appendRow("Customer Profiles", [trimId, name, phone, ts]);
+  }
 }
 
 export async function updatePaymentProof(
