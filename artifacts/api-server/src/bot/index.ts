@@ -95,6 +95,13 @@ function choiceKB(options: string[]) {
   return Markup.keyboard(rows).resize();
 }
 
+function faqKB(options: string[]) {
+  const rows: string[][] = [];
+  for (let i = 0; i < options.length; i += 2) rows.push(options.slice(i, i + 2));
+  rows.push(["🔙 Back to Main Menu"]);
+  return Markup.keyboard(rows).resize();
+}
+
 // ── Helpers ────────────────────────────────────────────────────────────────────
 async function sendMenu(ctx: Context) {
   await ctx.reply("How can I help you today? Please choose an option below. 👇", MAIN_MENU);
@@ -911,14 +918,20 @@ async function handleFaq(ctx: Context, userId: number, text: string) {
   if (FAQ_TOPICS.includes(text)) {
     const answer = FAQ_ANSWERS[text];
     if (answer) {
-      resetSession(userId);
-      await ctx.reply(answer, { parse_mode: "Markdown", ...MAIN_MENU });
+      // Send the answer, then immediately re-show the FAQ menu
+      await ctx.reply(answer, { parse_mode: "Markdown" });
+      setState(userId, "FAQ_MENU");
+      await ctx.reply(
+        `Anything else you would like to know? 👇`,
+        { ...faqKB(FAQ_TOPICS) },
+      );
       return;
     }
   }
+  // Unknown input — re-show FAQ menu
   setState(userId, "FAQ_MENU");
   await ctx.reply(`❓ *FAQ / Common Questions*\n\nWhat would you like to know?`, {
-    parse_mode: "Markdown", ...choiceKB(FAQ_TOPICS),
+    parse_mode: "Markdown", ...faqKB(FAQ_TOPICS),
   });
 }
 
@@ -1265,8 +1278,8 @@ export async function startBot() {
     const text = ctx.message.text.trim();
     const session = getSession(userId);
 
-    // Universal cancel
-    if (text === "❌ Cancel" || text === "🔙 Cancel") {
+    // Universal cancel / back to main menu
+    if (text === "❌ Cancel" || text === "🔙 Cancel" || text === "🔙 Back to Main Menu") {
       resetSession(userId);
       await sendMenu(ctx);
       return;
@@ -1321,7 +1334,7 @@ export async function startBot() {
         case "❓ FAQ / Common Questions":
           setState(userId, "FAQ_MENU");
           await ctx.reply(`❓ *FAQ / Common Questions*\n\nWhat would you like to know?`, {
-            parse_mode: "Markdown", ...choiceKB(FAQ_TOPICS),
+            parse_mode: "Markdown", ...faqKB(FAQ_TOPICS),
           });
           return;
 
