@@ -1,0 +1,125 @@
+Use this prompt too:
+
+Improve the Order ID / Invoice No logic for all customer service menu buttons.
+
+Current menu buttons:
+
+1. Submit Payment Proof
+2. Check Order Status
+3. Request Invoice Copy
+4. Climate Voucher Enquiry
+5. Speak to Staff
+6. FAQ / Common Questions
+
+Current intended logic:
+For customers who already have an Order ID / Invoice No, the bot should only ask for the Order ID / Invoice No because the customer’s name, phone number, and order details should already exist in the order record.
+
+The bot should not repeatedly ask existing customers for their name and phone number if they already provide a valid Order ID / Invoice No.
+
+Expected flow:
+
+1. Submit Payment Proof
+   Primary flow:
+
+* Ask for Invoice No / Order ID
+* Ask customer to upload payment screenshot
+* Send payment proof summary to staff
+
+Fallback flow:
+
+* If customer does not have Invoice No / Order ID, allow them to press or type “I don’t have an Order ID”
+* Then ask for:
+
+  * Name
+  * Phone number
+  * Payment screenshot
+  * Optional remarks
+* Send summary to staff for manual checking
+
+2. Check Order Status
+   Primary flow:
+
+* Ask for Invoice No / Order ID
+* If found, show order/payment status from Google Sheets
+
+Fallback flow:
+
+* If customer does not have Invoice No / Order ID, ask for:
+
+  * Name
+  * Phone number
+* Send request to staff to manually check order status
+
+3. Request Invoice Copy
+   Primary flow:
+
+* Ask for Invoice No / Order ID
+* If found, send invoice copy or notify staff to resend invoice
+
+Fallback flow:
+
+* If customer does not have Invoice No / Order ID, ask for:
+
+  * Name
+  * Phone number
+* Send request to staff to manually locate and resend invoice
+
+4. Climate Voucher Enquiry
+   This flow should not require Order ID / Invoice No because it may be a pre-purchase enquiry.
+
+Ask for:
+
+* Product link, product name, model, or screenshot
+* Name
+* Phone number
+* Optional remarks
+
+Do not ask for voucher code because the company said Climate Voucher payment is scanned during delivery at the customer’s house.
+
+5. Speak to Staff
+   Primary flow:
+
+* Ask for Order ID / Invoice No first
+* If customer has it, use it as the main identifier and ask for issue category + message
+* Do not ask for name and phone again unless the Order ID is not found
+
+Fallback flow:
+
+* If customer taps “I don’t have an Order ID”, check if the Telegram user has saved previous details
+* If previous details exist, show them and ask if they are still correct
+* If correct, continue to issue category + message
+* If incorrect, allow customer to update name and phone
+* If no previous details exist, ask for name and phone
+
+6. FAQ / Common Questions
+
+* Do not collect customer details first
+* Show common questions and answers
+* Add a “Speak to Staff” option if the FAQ does not solve the issue
+
+Important implementation rules:
+
+* Use Order ID / Invoice No as the main identifier for existing orders.
+* Only collect name and phone when:
+
+  1. Customer does not have an Order ID / Invoice No
+  2. The Order ID / Invoice No is not found
+  3. The enquiry is not linked to an existing order, such as Climate Voucher Enquiry
+* Avoid asking customers to repeat details unnecessarily.
+* All fallback submissions should still be sent to the staff group with a clear label such as “Manual Check Required”.
+
+Suggested staff summary format:
+
+📩 Customer Service Request
+
+Type: Check Order Status
+Identifier: No Order ID Provided
+Name: [customer name]
+Phone: [customer phone]
+Message: Customer requested manual order status check.
+
+Action Required:
+Staff to manually check and follow up with customer.
+
+Professional project explanation:
+“The bot uses Order ID / Invoice No as the main identifier for existing customers. Name and phone number are only collected when the customer does not have an Order ID, when the Order ID cannot be found, or when the enquiry is not linked to an existing order. This reduces repeated questions and matches the company’s requirement to collect customer details quickly in one flow.”
