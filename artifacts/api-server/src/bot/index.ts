@@ -17,7 +17,7 @@ import {
   updatePaymentProof,
   type OrderSummary,
 } from "./sheets.js";
-import { FAQ_ANSWERS, FAQ_TOPICS, VOUCHER_INTENTS } from "./faq-data.js";
+import { FAQ_ANSWERS, FAQ_TOPICS } from "./faq-data.js";
 import { logger } from "../lib/logger.js";
 
 // ── Session ────────────────────────────────────────────────────────────────────
@@ -25,20 +25,16 @@ interface Session {
   state: string;
   data: Record<string, string>;
 }
-
 const sessions = new Map<number, Session>();
-
 function getSession(userId: number): Session {
   if (!sessions.has(userId)) sessions.set(userId, { state: "IDLE", data: {} });
   return sessions.get(userId)!;
 }
-
 function setState(userId: number, state: string, data: Record<string, string> = {}) {
   const s = getSession(userId);
   s.state = state;
   s.data = { ...s.data, ...data };
 }
-
 function resetSession(userId: number) {
   sessions.set(userId, { state: "IDLE", data: {} });
 }
@@ -48,7 +44,6 @@ function isValidSGPhone(raw: string): boolean {
   const cleaned = raw.replace(/[\s\-\(\)]/g, "").replace(/^(\+65|65)/, "");
   return /^[89]\d{7}$/.test(cleaned);
 }
-
 function isValidName(text: string): boolean {
   return text.trim().length >= 3 && /[a-zA-Z]/.test(text);
 }
@@ -78,6 +73,8 @@ const MAIN_MENU = Markup.keyboard([
 ]).resize();
 
 const CANCEL_KB = Markup.keyboard([["❌ Cancel"]]).resize();
+
+const SKIP_CANCEL_KB = Markup.keyboard([["⏭️ No remarks", "❌ Cancel"]]).resize();
 
 const NO_ORDER_ID_KB = Markup.keyboard([
   ["🔍 Search by Phone Number", "🆕 I don't have an Order ID"],
@@ -113,7 +110,6 @@ function money(value: unknown): string {
   return s.startsWith("S$") ? s : `S$${s}`;
 }
 
-// Customer-facing order card: all fields except email/payment method.
 function formatOrderCard(order: OrderSummary, title = "📋 *Order Details*"): string {
   let msg = `${title}\n\n`;
   msg += `🔖 *Order ID:* \`${safe(order.invoiceNo)}\`\n`;
@@ -133,7 +129,6 @@ function formatOrderCard(order: OrderSummary, title = "📋 *Order Details*"): s
   return msg;
 }
 
-// Build a keyboard from a list of orders (for phone-search results).
 function orderPickKB(orders: OrderSummary[]): ReturnType<typeof Markup.keyboard> {
   const rows = orders.map((o) => {
     const label = `${safe(o.invoiceNo)} — ${safe(o.products, "Order").slice(0, 25)} (${safe(o.orderStatus, safe(o.paymentStatus, "—"))})`;
@@ -143,15 +138,48 @@ function orderPickKB(orders: OrderSummary[]): ReturnType<typeof Markup.keyboard>
   return Markup.keyboard(rows).resize();
 }
 
-// Try to look up existing customer details for a given Telegram user ID.
-async function tryGetSavedDetails(
+async function tryGetSavedDetails(userId: number): Promise<{ name: string; phone: string } | null> {
+  try { return await getCustomerByTelegramId(String(userId)); } catch { return null; }
+}
+
+// Send a "Manual Check Required" notification to the staff group.
+// Returns the generated Ticket ID.
+async function sendManualCheckToStaff(
+  ctx: Context,
   userId: number,
-): Promise<{ name: string; phone: string } | null> {
-  try {
-    return await getCustomerByTelegramId(String(userId));
-  } catch {
-    return null;
+  type: string,
+  name: string,
+  phone: string,
+  staffMessage: string,
+): Promise<string> {
+  const ts = sgTimestamp();
+  const ticketId = generateId("TKT");
+  const telegramUser = ctx.from?.username ? `@${ctx.from.username}` : `ID:${userId}`;
+
+  await appendRow("Staff Support", [
+    ticketId, ts, name, phone, type, staffMessage, "", "Issue Raised",
+  ]);
+
+  const staffGroupId = process.env["STAFF_GROUP_CHAT_ID"];
+  if (staffGroupId) {
+    const msg =
+      `📩 *Customer Service Request*\n\n` +
+      `Type: ${type}\n` +
+      `Identifier: No Order ID Provided\n` +
+      `👤 Name: ${name}\n` +
+      `📱 Phone: ${phone}\n` +
+      `💬 Telegram: ${telegramUser}\n` +
+      `🗓 Time: ${ts}\n\n` +
+      `*Message:*\n${staffMessage}\n\n` +
+      `⚠️ *Action Required:*\nStaff to manually check and follow up with customer.`;
+    await ctx.telegram.sendMessage(staffGroupId, msg, {
+      parse_mode: "Markdown",
+      reply_markup: Markup.inlineKeyboard([
+        [Markup.button.callback("✅ Mark Resolved", `resolve_tkt:${ticketId}`)],
+      ]).reply_markup,
+    });
   }
+  return ticketId;
 }
 
 // ── Staff order lookup ─────────────────────────────────────────────────────────
@@ -159,7 +187,6 @@ async function handleStaffLookup(ctx: Context, userId: number, text: string) {
   const invNo = text.trim().toUpperCase();
   let order: OrderSummary | null = null;
   try { order = await getOrderByInvoiceNo(invNo); } catch {}
-
   resetSession(userId);
 
   if (!order) {
@@ -186,23 +213,21 @@ async function handleStaffLookup(ctx: Context, userId: number, text: string) {
   }
   msg += `📝 *Notes:* ${safe(order.notes, "None")}\n`;
 
-  const awaitingPayment = (order.paymentStatus ?? "").toLowerCase().includes("awaiting");
-  const hasTelegramId = !!(order.telegramChatId ?? "").trim();
-
-  // Send card with main menu, then offer reminder button if eligible
   await ctx.reply(msg, { parse_mode: "Markdown", ...MAIN_MENU });
 
+  const awaitingPayment = (order.paymentStatus ?? "").toLowerCase().includes("awaiting");
+  const hasTelegramId = !!(order.telegramChatId ?? "").trim();
   if (awaitingPayment && hasTelegramId) {
     const alreadySent = (order.notes ?? "").includes("Reminder sent");
-    const label = alreadySent
-      ? "⏰ Send Another Payment Reminder"
-      : "⏰ Send Payment Reminder";
     await ctx.reply(
       `💡 This order is *awaiting payment* and the customer has Telegram linked.${alreadySent ? "\n_(A reminder was previously sent — see Notes above)_" : ""}`,
       {
         parse_mode: "Markdown",
         reply_markup: Markup.inlineKeyboard([
-          [Markup.button.callback(label, `remind:${order.invoiceNo}`)],
+          [Markup.button.callback(
+            alreadySent ? "⏰ Send Another Payment Reminder" : "⏰ Send Payment Reminder",
+            `remind:${order.invoiceNo}`,
+          )],
         ]).reply_markup,
       },
     );
@@ -210,43 +235,39 @@ async function handleStaffLookup(ctx: Context, userId: number, text: string) {
 }
 
 // ── CHECK ORDER STATUS ─────────────────────────────────────────────────────────
+// Primary: Order ID → show order card (with payment reminder hint if awaiting)
+// Fallback: "I don't have an Order ID" → collect name + phone → send to staff
 async function handleOrderStatus(ctx: Context, userId: number, text: string, session: Session) {
   switch (session.state) {
     case "ORDER_STATUS_INPUT": {
       if (text === "🔍 Search by Phone Number") {
         setState(userId, "ORDER_STATUS_PHONE");
+        await ctx.reply(`📱 Enter your *Singapore phone number* to search for your orders:`, {
+          parse_mode: "Markdown", ...CANCEL_KB,
+        });
+        return;
+      }
+      if (text === "🆕 I don't have an Order ID") {
+        setState(userId, "ORDER_STATUS_NO_ORDER_NAME");
         await ctx.reply(
-          `📱 Enter your *Singapore phone number* to search for your orders:`,
+          `Please enter your *full name* so we can ask staff to locate your order:`,
           { parse_mode: "Markdown", ...CANCEL_KB },
         );
         return;
       }
-      if (text === "🆕 I don't have an Order ID") {
-        resetSession(userId);
-        await ctx.reply(
-          `If you haven't received an Order ID yet, please speak to our staff.`,
-          MAIN_MENU,
-        );
-        return;
-      }
-
       const invNo = text.trim().toUpperCase();
       let order: OrderSummary | null = null;
       try { order = await getOrderByInvoiceNo(invNo); } catch {}
       resetSession(userId);
-
       if (!order) {
         await ctx.reply(
-          `❌ Order ID *${invNo}* was not found.\n\nTap *🔍 Check Order Status* again and choose *Search by Phone Number*, or tap *👨‍💼 Speak to Staff* for help.`,
+          `❌ Order ID *${invNo}* was not found.\n\nTap *🔍 Check Order Status* again and choose *Search by Phone Number* to search by phone, or tap *👨‍💼 Speak to Staff* for help.`,
           { parse_mode: "Markdown", ...MAIN_MENU },
         );
         return;
       }
-
       let msg = formatOrderCard(order);
-      // Payment reminder
-      const ps = (order.paymentStatus ?? "").toLowerCase();
-      if (ps.includes("awaiting payment") || ps.includes("pending payment")) {
+      if ((order.paymentStatus ?? "").toLowerCase().includes("awaiting")) {
         msg += `\n⚠️ *Action Required:* Your order is awaiting payment. Please transfer the amount and tap *📤 Submit Payment Proof* to upload your screenshot.`;
       }
       await ctx.reply(msg, { parse_mode: "Markdown", ...MAIN_MENU });
@@ -260,25 +281,25 @@ async function handleOrderStatus(ctx: Context, userId: number, text: string, ses
       }
       let orders: OrderSummary[] = [];
       try { orders = await getOrdersByPhone(text); } catch {}
-      resetSession(userId);
 
       if (orders.length === 0) {
+        // Phone not found → collect name for manual check
+        setState(userId, "ORDER_STATUS_NO_ORDER_NAME", { noOrderPhone: text });
         await ctx.reply(
-          `❌ No orders found for phone number *${text}*.\n\nPlease check the number or tap *👨‍💼 Speak to Staff* for help.`,
-          { parse_mode: "Markdown", ...MAIN_MENU },
+          `❌ No orders found for *${text}*.\n\nPlease enter your *full name* so we can ask staff to locate your order manually:`,
+          { parse_mode: "Markdown", ...CANCEL_KB },
         );
         return;
       }
       if (orders.length === 1) {
+        resetSession(userId);
         let msg = formatOrderCard(orders[0]!);
-        const ps = (orders[0]!.paymentStatus ?? "").toLowerCase();
-        if (ps.includes("awaiting payment") || ps.includes("pending payment")) {
+        if ((orders[0]!.paymentStatus ?? "").toLowerCase().includes("awaiting")) {
           msg += `\n⚠️ *Action Required:* Your order is awaiting payment. Please tap *📤 Submit Payment Proof* after transferring.`;
         }
         await ctx.reply(msg, { parse_mode: "Markdown", ...MAIN_MENU });
         return;
       }
-      // Multiple — let customer pick
       setState(userId, "ORDER_STATUS_PICK", { pickOrders: JSON.stringify(orders.map((o) => o.invoiceNo)) });
       let pickMsg = `📋 *${orders.length} orders found* for that phone number. Which one would you like to check?\n\n`;
       orders.forEach((o, i) => {
@@ -291,15 +312,13 @@ async function handleOrderStatus(ctx: Context, userId: number, text: string, ses
     case "ORDER_STATUS_PICK": {
       const ids: string[] = JSON.parse(session.data["pickOrders"] ?? "[]");
       const invNo = text.split(" — ")[0]?.trim() ?? text.trim().toUpperCase();
-      const order = ids.find((id) => invNo.toUpperCase().includes(id.toUpperCase()));
-      if (!order) {
-        await ctx.reply("Please tap one of the order options below.", orderPickKB(
-          ids.map((id) => ({ invoiceNo: id } as OrderSummary)),
-        ));
+      const matchId = ids.find((id) => invNo.toUpperCase().includes(id.toUpperCase()));
+      if (!matchId) {
+        await ctx.reply("Please tap one of the order options below.", orderPickKB(ids.map((id) => ({ invoiceNo: id } as OrderSummary))));
         return;
       }
       let found: OrderSummary | null = null;
-      try { found = await getOrderByInvoiceNo(order); } catch {}
+      try { found = await getOrderByInvoiceNo(matchId); } catch {}
       resetSession(userId);
       if (found) {
         await ctx.reply(formatOrderCard(found), { parse_mode: "Markdown", ...MAIN_MENU });
@@ -308,38 +327,183 @@ async function handleOrderStatus(ctx: Context, userId: number, text: string, ses
       }
       break;
     }
+
+    case "ORDER_STATUS_NO_ORDER_NAME": {
+      if (!isValidName(text)) {
+        await ctx.reply("❌ Please enter your full name, e.g. Tan Wei Ming.", CANCEL_KB);
+        return;
+      }
+      setState(userId, "ORDER_STATUS_NO_ORDER_PHONE", { noOrderName: text.trim() });
+      await ctx.reply(`📱 What is your *Singapore phone number*?`, {
+        parse_mode: "Markdown", ...CANCEL_KB,
+      });
+      break;
+    }
+
+    case "ORDER_STATUS_NO_ORDER_PHONE": {
+      if (!isValidSGPhone(text)) {
+        await ctx.reply("❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).", CANCEL_KB);
+        return;
+      }
+      const name = session.data["noOrderName"] ?? "Not provided";
+      const phone = text.trim();
+      try {
+        const ticketId = await sendManualCheckToStaff(
+          ctx, userId,
+          "Check Order Status",
+          name, phone,
+          "Customer requested manual order status check.",
+        );
+        resetSession(userId);
+        await ctx.reply(
+          `✅ *Request submitted!*\n\n🎫 Ticket: \`${ticketId}\`\n\nOur staff will check your order and follow up with you at *${phone}* shortly. Thank you!`,
+          { parse_mode: "Markdown", ...MAIN_MENU },
+        );
+      } catch (err) {
+        logger.error({ err }, "Failed to submit manual order status check");
+        await ctx.reply("❌ Something went wrong. Please try again or tap 👨‍💼 Speak to Staff.", MAIN_MENU);
+        resetSession(userId);
+      }
+      break;
+    }
   }
 }
 
 // ── REQUEST INVOICE COPY ───────────────────────────────────────────────────────
-async function handleInvoiceCopy(ctx: Context, userId: number, text: string) {
-  const invNo = text.trim().toUpperCase();
-  let order: OrderSummary | null = null;
-  try { order = await getOrderByInvoiceNo(invNo); } catch {}
-  resetSession(userId);
+// Primary: Order ID → log + notify staff to resend
+// Fallback: No Order ID → collect name + phone → send to staff
+async function handleInvoiceCopy(ctx: Context, userId: number, text: string, session: Session) {
+  switch (session.state) {
+    case "INVOICE_COPY_INPUT": {
+      if (text === "🔍 Search by Phone Number") {
+        setState(userId, "INVOICE_COPY_PHONE");
+        await ctx.reply(`📱 Enter your *Singapore phone number* to find your order:`, {
+          parse_mode: "Markdown", ...CANCEL_KB,
+        });
+        return;
+      }
+      if (text === "🆕 I don't have an Order ID") {
+        setState(userId, "INVOICE_COPY_NO_ORDER_NAME");
+        await ctx.reply(`Please enter your *full name* so we can locate your invoice:`, {
+          parse_mode: "Markdown", ...CANCEL_KB,
+        });
+        return;
+      }
+      const invNo = text.trim().toUpperCase();
+      let order: OrderSummary | null = null;
+      try { order = await getOrderByInvoiceNo(invNo); } catch {}
+      if (!order) {
+        await ctx.reply(
+          `❌ Order ID *${invNo}* was not found.\n\nPlease check and try again, or tap *I don't have an Order ID* if you are unsure of your Order ID.`,
+          { parse_mode: "Markdown", ...NO_ORDER_ID_KB },
+        );
+        return;
+      }
+      await processInvoiceCopyFound(ctx, userId, order);
+      break;
+    }
 
-  if (!order) {
-    await ctx.reply(
-      `❌ Order ID *${invNo}* was not found. Please check and try again, or tap *👨‍💼 Speak to Staff*.`,
-      { parse_mode: "Markdown", ...MAIN_MENU },
-    );
-    return;
+    case "INVOICE_COPY_PHONE": {
+      if (!isValidSGPhone(text)) {
+        await ctx.reply("❌ Please enter a valid Singapore phone number (e.g. 91234567).", CANCEL_KB);
+        return;
+      }
+      let orders: OrderSummary[] = [];
+      try { orders = await getOrdersByPhone(text); } catch {}
+      if (orders.length === 0) {
+        setState(userId, "INVOICE_COPY_NO_ORDER_NAME", { noOrderPhone: text });
+        await ctx.reply(
+          `❌ No orders found for *${text}*.\n\nPlease enter your *full name* and we will have staff locate your invoice manually:`,
+          { parse_mode: "Markdown", ...CANCEL_KB },
+        );
+        return;
+      }
+      if (orders.length === 1) {
+        await processInvoiceCopyFound(ctx, userId, orders[0]!);
+        return;
+      }
+      setState(userId, "INVOICE_COPY_PICK", { pickOrders: JSON.stringify(orders.map((o) => o.invoiceNo)) });
+      let pickMsg = `📋 *${orders.length} orders found*. Which invoice do you need?\n\n`;
+      orders.forEach((o, i) => {
+        pickMsg += `${i + 1}. \`${safe(o.invoiceNo)}\` — ${safe(o.products, "Order").slice(0, 30)} *(${safe(o.paymentStatus, "—")})*\n`;
+      });
+      await ctx.reply(pickMsg, { parse_mode: "Markdown", ...orderPickKB(orders) });
+      break;
+    }
+
+    case "INVOICE_COPY_PICK": {
+      const ids: string[] = JSON.parse(session.data["pickOrders"] ?? "[]");
+      const invNo = text.split(" — ")[0]?.trim() ?? text.trim().toUpperCase();
+      const matchId = ids.find((id) => invNo.toUpperCase().includes(id.toUpperCase()));
+      if (!matchId) {
+        await ctx.reply("Please tap one of the order options below.", CANCEL_KB);
+        return;
+      }
+      let found: OrderSummary | null = null;
+      try { found = await getOrderByInvoiceNo(matchId); } catch {}
+      if (found) {
+        await processInvoiceCopyFound(ctx, userId, found);
+      } else {
+        await ctx.reply("❌ Could not load that order. Please try again.", CANCEL_KB);
+      }
+      break;
+    }
+
+    case "INVOICE_COPY_NO_ORDER_NAME": {
+      if (!isValidName(text)) {
+        await ctx.reply("❌ Please enter your full name, e.g. Tan Wei Ming.", CANCEL_KB);
+        return;
+      }
+      setState(userId, "INVOICE_COPY_NO_ORDER_PHONE", { noOrderName: text.trim() });
+      await ctx.reply(`📱 What is your *Singapore phone number*?`, {
+        parse_mode: "Markdown", ...CANCEL_KB,
+      });
+      break;
+    }
+
+    case "INVOICE_COPY_NO_ORDER_PHONE": {
+      if (!isValidSGPhone(text)) {
+        await ctx.reply("❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).", CANCEL_KB);
+        return;
+      }
+      const name = session.data["noOrderName"] ?? "Not provided";
+      const phone = text.trim();
+      try {
+        const ticketId = await sendManualCheckToStaff(
+          ctx, userId,
+          "Request Invoice Copy",
+          name, phone,
+          "Customer requested invoice copy. No Order ID provided.",
+        );
+        resetSession(userId);
+        await ctx.reply(
+          `✅ *Request submitted!*\n\n🎫 Ticket: \`${ticketId}\`\n\nOur staff will locate and resend your invoice to *${phone}* shortly. Thank you!`,
+          { parse_mode: "Markdown", ...MAIN_MENU },
+        );
+      } catch (err) {
+        logger.error({ err }, "Failed to submit manual invoice copy request");
+        await ctx.reply("❌ Something went wrong. Please try again or tap 👨‍💼 Speak to Staff.", MAIN_MENU);
+        resetSession(userId);
+      }
+      break;
+    }
   }
+}
 
+async function processInvoiceCopyFound(ctx: Context, userId: number, order: OrderSummary) {
   const ts = sgTimestamp();
-  try { await logInvoiceCopyRequest(invNo, ts); } catch {}
-
+  try { await logInvoiceCopyRequest(order.invoiceNo, ts); } catch {}
   const staffGroupId = process.env["STAFF_GROUP_CHAT_ID"];
   if (staffGroupId) {
     try {
       await ctx.telegram.sendMessage(
         staffGroupId,
-        `📄 *Invoice Copy Requested*\n\nOrder ID: ${invNo}\nCustomer: ${safe(order.customerName)}\nPhone: ${safe(order.phone)}\nTime: ${ts}\n\nPlease resend the invoice to the customer.`,
+        `📄 *Invoice Copy Requested*\n\nOrder ID: ${order.invoiceNo}\nCustomer: ${safe(order.customerName)}\nPhone: ${safe(order.phone)}\nTime: ${ts}\n\nPlease resend the invoice to the customer.`,
         { parse_mode: "Markdown" },
       );
     } catch {}
   }
-
+  resetSession(userId);
   let msg = `📄 *Invoice Copy Request Received*\n\n`;
   msg += formatOrderCard(order);
   msg += `\n\nYour request has been logged. Our staff will resend your invoice shortly.\nFor urgent requests, tap *👨‍💼 Speak to Staff*.`;
@@ -347,34 +511,33 @@ async function handleInvoiceCopy(ctx: Context, userId: number, text: string) {
 }
 
 // ── SUBMIT PAYMENT PROOF ───────────────────────────────────────────────────────
+// Primary: Order ID → show order summary → upload screenshot → send to staff
+// Fallback: No Order ID → collect name + phone → upload screenshot + optional remarks → send to staff
 async function handlePayProof(ctx: Context, userId: number, text: string, session: Session) {
   switch (session.state) {
     case "PAY_PROOF_INVOICE": {
       if (text === "🔍 Search by Phone Number") {
         setState(userId, "PAY_PROOF_INVOICE_PHONE");
-        await ctx.reply(
-          `📱 Enter your *Singapore phone number* to find your order:`,
-          { parse_mode: "Markdown", ...CANCEL_KB },
-        );
+        await ctx.reply(`📱 Enter your *Singapore phone number* to find your order:`, {
+          parse_mode: "Markdown", ...CANCEL_KB,
+        });
         return;
       }
       if (text === "🆕 I don't have an Order ID") {
-        resetSession(userId);
+        setState(userId, "PAY_PROOF_NO_ORDER_NAME");
         await ctx.reply(
-          `Please ask your sales contact for your Invoice / Order ID first, or tap *👨‍💼 Speak to Staff* for help.`,
-          { parse_mode: "Markdown", ...MAIN_MENU },
+          `No problem! Please enter your *full name* so we can match your payment manually:`,
+          { parse_mode: "Markdown", ...CANCEL_KB },
         );
         return;
       }
-
       const invNo = text.trim().toUpperCase();
       let order: OrderSummary | null = null;
       try { order = await getOrderByInvoiceNo(invNo); } catch {}
-
       if (!order) {
         await ctx.reply(
-          `❌ Order ID *${invNo}* was not found. Please double-check and try again.`,
-          { parse_mode: "Markdown", ...CANCEL_KB },
+          `❌ Order ID *${invNo}* was not found.\n\nPlease double-check and try again, or search by phone number.`,
+          { parse_mode: "Markdown", ...NO_ORDER_ID_KB },
         );
         return;
       }
@@ -389,10 +552,10 @@ async function handlePayProof(ctx: Context, userId: number, text: string, sessio
       }
       let orders: OrderSummary[] = [];
       try { orders = await getOrdersByPhone(text); } catch {}
-
       if (orders.length === 0) {
+        setState(userId, "PAY_PROOF_NO_ORDER_NAME", { noOrderPhone: text });
         await ctx.reply(
-          `❌ No orders found for *${text}*. Please check or tap *👨‍💼 Speak to Staff*.`,
+          `❌ No orders found for *${text}*.\n\nPlease enter your *full name* and we'll match your payment manually:`,
           { parse_mode: "Markdown", ...CANCEL_KB },
         );
         return;
@@ -413,13 +576,13 @@ async function handlePayProof(ctx: Context, userId: number, text: string, sessio
     case "PAY_PROOF_INVOICE_PICK": {
       const ids: string[] = JSON.parse(session.data["pickOrders"] ?? "[]");
       const invNo = text.split(" — ")[0]?.trim() ?? text.trim().toUpperCase();
-      const order = ids.find((id) => invNo.toUpperCase().includes(id.toUpperCase()));
-      if (!order) {
+      const matchId = ids.find((id) => invNo.toUpperCase().includes(id.toUpperCase()));
+      if (!matchId) {
         await ctx.reply("Please tap one of the order options below.", CANCEL_KB);
         return;
       }
       let found: OrderSummary | null = null;
-      try { found = await getOrderByInvoiceNo(order); } catch {}
+      try { found = await getOrderByInvoiceNo(matchId); } catch {}
       if (found) {
         await showProofOrderConfirm(ctx, userId, found);
       } else {
@@ -429,10 +592,48 @@ async function handlePayProof(ctx: Context, userId: number, text: string, sessio
     }
 
     case "PAY_PROOF_PHOTO": {
+      await ctx.reply("📷 Please *upload a screenshot or photo* of your payment proof.", {
+        parse_mode: "Markdown", ...CANCEL_KB,
+      });
+      break;
+    }
+
+    // ── Fallback flow (no Order ID) ────────────────────────────────────────────
+    case "PAY_PROOF_NO_ORDER_NAME": {
+      if (!isValidName(text)) {
+        await ctx.reply("❌ Please enter your full name, e.g. Tan Wei Ming.", CANCEL_KB);
+        return;
+      }
+      setState(userId, "PAY_PROOF_NO_ORDER_PHONE", { noOrderName: text.trim() });
+      await ctx.reply(`📱 What is your *Singapore phone number*?`, {
+        parse_mode: "Markdown", ...CANCEL_KB,
+      });
+      break;
+    }
+
+    case "PAY_PROOF_NO_ORDER_PHONE": {
+      if (!isValidSGPhone(text)) {
+        await ctx.reply("❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).", CANCEL_KB);
+        return;
+      }
+      setState(userId, "PAY_PROOF_NO_ORDER_PHOTO", { noOrderPhone: text.trim() });
       await ctx.reply(
-        "📷 Please *upload a screenshot or photo* of your payment proof.",
+        `✅ Details saved.\n\nNow please upload your *PayNow / Bank Transfer screenshot*: 📸`,
         { parse_mode: "Markdown", ...CANCEL_KB },
       );
+      break;
+    }
+
+    case "PAY_PROOF_NO_ORDER_PHOTO": {
+      await ctx.reply("📷 Please *upload a screenshot or photo* of your payment proof.", {
+        parse_mode: "Markdown", ...CANCEL_KB,
+      });
+      break;
+    }
+
+    case "PAY_PROOF_NO_ORDER_REMARKS": {
+      const remarks = (text === "⏭️ No remarks") ? "" : text;
+      await submitManualPaymentProof(ctx, userId, session, remarks);
       break;
     }
   }
@@ -454,14 +655,11 @@ async function showProofOrderConfirm(ctx: Context, userId: number, order: OrderS
 async function submitPaymentProof(ctx: Context, userId: number, session: Session, fileId: string) {
   const invoiceNo = session.data["proofInvoiceNo"] ?? "";
   const customerChatId = String(userId);
-
   try {
     const order = await getOrderByInvoiceNo(invoiceNo);
     if (!order) throw new Error("Order not found");
-
     const ts = sgTimestamp();
     await updatePaymentProof(invoiceNo, fileId, ts, customerChatId);
-
     const staffGroupId = process.env["STAFF_GROUP_CHAT_ID"];
     if (staffGroupId) {
       const caption =
@@ -473,7 +671,6 @@ async function submitPaymentProof(ctx: Context, userId: number, session: Session
         `Total Amount: ${money(order.totalAmount)}\n` +
         `Status: Payment Proof Submitted - Awaiting Verification\n\n` +
         `*Action Required:* Verify screenshot against PayNow / bank record. Tap button below if correct.`;
-
       await ctx.telegram.sendPhoto(staffGroupId, fileId, {
         caption,
         parse_mode: "Markdown",
@@ -482,13 +679,9 @@ async function submitPaymentProof(ctx: Context, userId: number, session: Session
         ]).reply_markup,
       });
     }
-
     resetSession(userId);
     await ctx.reply(
-      `✅ *Payment proof submitted!*\n\n` +
-        `🔖 *Order ID:* \`${invoiceNo}\`\n` +
-        `📌 *Status:* Payment Proof Submitted - Awaiting Verification\n\n` +
-        `Our staff will verify and update your order status. Thank you! 🙏`,
+      `✅ *Payment proof submitted!*\n\n🔖 *Order ID:* \`${invoiceNo}\`\n📌 *Status:* Payment Proof Submitted - Awaiting Verification\n\nOur staff will verify and update your order status. Thank you! 🙏`,
       { parse_mode: "Markdown", ...MAIN_MENU },
     );
   } catch (err) {
@@ -498,44 +691,65 @@ async function submitPaymentProof(ctx: Context, userId: number, session: Session
   }
 }
 
-// ── CLIMATE / CDC VOUCHER ENQUIRY ──────────────────────────────────────────────
+async function submitManualPaymentProof(
+  ctx: Context,
+  userId: number,
+  session: Session,
+  remarks: string,
+) {
+  const name = session.data["noOrderName"] ?? "Not provided";
+  const phone = session.data["noOrderPhone"] ?? "Not provided";
+  const photoId = session.data["noOrderPhotoId"] ?? "";
+  const ts = sgTimestamp();
+  const ticketId = generateId("TKT");
+  const telegramUser = ctx.from?.username ? `@${ctx.from.username}` : `ID:${userId}`;
+
+  try {
+    await appendRow("Staff Support", [
+      ticketId, ts, name, phone, "Payment Proof (No Order ID)",
+      remarks || "No remarks", photoId, "Issue Raised",
+    ]);
+
+    const staffGroupId = process.env["STAFF_GROUP_CHAT_ID"];
+    if (staffGroupId) {
+      const caption =
+        `📩 *Payment Proof Submission (No Order ID)*\n\n` +
+        `🎫 Ticket: ${ticketId}\n` +
+        `👤 Name: ${name}\n` +
+        `📱 Phone: ${phone}\n` +
+        `💬 Telegram: ${telegramUser}\n` +
+        `🗓 Time: ${ts}\n` +
+        (remarks ? `📝 Remarks: ${remarks}\n` : "") +
+        `\n⚠️ *Manual Check Required:* No Order ID. Please verify payment manually.`;
+      await ctx.telegram.sendPhoto(staffGroupId, photoId, {
+        caption,
+        parse_mode: "Markdown",
+        reply_markup: Markup.inlineKeyboard([
+          [Markup.button.callback("✅ Mark Resolved", `resolve_tkt:${ticketId}`)],
+        ]).reply_markup,
+      });
+    }
+
+    resetSession(userId);
+    await ctx.reply(
+      `✅ *Payment proof submitted!*\n\n🎫 Ticket: \`${ticketId}\`\n\nOur staff will verify your payment manually and follow up at *${phone}*. Thank you! 🙏`,
+      { parse_mode: "Markdown", ...MAIN_MENU },
+    );
+  } catch (err) {
+    logger.error({ err }, "Failed to submit manual payment proof");
+    await ctx.reply("❌ Something went wrong. Please try again or tap 👨‍💼 Speak to Staff.", MAIN_MENU);
+    resetSession(userId);
+  }
+}
+
+// ── CLIMATE VOUCHER ENQUIRY ────────────────────────────────────────────────────
+// Flow: product link/screenshot → name/phone (or reuse saved) → optional remarks → submit
+// No voucher code/intent asked — voucher is scanned at delivery
 async function handleVoucher(ctx: Context, userId: number, text: string, session: Session) {
   switch (session.state) {
     case "VOUCHER_PRODUCT": {
-      // Text product link entered
-      setState(userId, "VOUCHER_INTENT", { voucherProduct: text.trim() });
-      await ctx.reply(
-        `Are you planning to use a *Climate Voucher* for this purchase?`,
-        choiceKB(VOUCHER_INTENTS),
-      );
-      break;
-    }
-
-    case "VOUCHER_INTENT": {
-      if (!VOUCHER_INTENTS.includes(text)) {
-        await ctx.reply("Please select one of the options below:", choiceKB(VOUCHER_INTENTS));
-        return;
-      }
-      setState(userId, "VOUCHER_INTENT", { voucherIntent: text });
-
-      // Check for saved customer details
-      const saved = await tryGetSavedDetails(userId);
-      if (saved) {
-        setState(userId, "VOUCHER_CONFIRM_DETAILS", {
-          savedName: saved.name,
-          savedPhone: saved.phone,
-        });
-        await ctx.reply(
-          `We found your previous details:\n\n👤 *Name:* ${saved.name}\n📱 *Phone:* ${saved.phone}\n\nAre these still correct?`,
-          { parse_mode: "Markdown", ...CONFIRM_DETAILS_KB },
-        );
-      } else {
-        setState(userId, "VOUCHER_NAME");
-        await ctx.reply(`👤 Please enter your *full name*:`, {
-          parse_mode: "Markdown",
-          ...CANCEL_KB,
-        });
-      }
+      setState(userId, "VOUCHER_PRODUCT", { voucherProduct: text.trim() });
+      await goToVoucherDetails(ctx, userId, session);
       break;
     }
 
@@ -547,13 +761,12 @@ async function handleVoucher(ctx: Context, userId: number, text: string, session
         });
         await ctx.reply(
           `📝 Any *remarks or additional details* for our staff? (e.g. delivery area, preferred timing, questions)`,
-          { parse_mode: "Markdown", ...CANCEL_KB },
+          { parse_mode: "Markdown", ...SKIP_CANCEL_KB },
         );
       } else if (text === "✏️ Update my details") {
         setState(userId, "VOUCHER_NAME");
         await ctx.reply(`👤 Please enter your *full name*:`, {
-          parse_mode: "Markdown",
-          ...CANCEL_KB,
+          parse_mode: "Markdown", ...CANCEL_KB,
         });
       } else {
         await ctx.reply("Please choose an option below:", CONFIRM_DETAILS_KB);
@@ -568,32 +781,47 @@ async function handleVoucher(ctx: Context, userId: number, text: string, session
       }
       setState(userId, "VOUCHER_PHONE", { voucherName: text.trim() });
       await ctx.reply(`📱 What is your *Singapore phone number*?`, {
-        parse_mode: "Markdown",
-        ...CANCEL_KB,
+        parse_mode: "Markdown", ...CANCEL_KB,
       });
       break;
     }
 
     case "VOUCHER_PHONE": {
       if (!isValidSGPhone(text)) {
-        await ctx.reply(
-          "❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).",
-          CANCEL_KB,
-        );
+        await ctx.reply("❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).", CANCEL_KB);
         return;
       }
       setState(userId, "VOUCHER_REMARKS", { voucherPhone: text.trim() });
       await ctx.reply(
-        `📝 Any *remarks or additional details*? (e.g. delivery area, preferred timing, questions)\n\nOr tap ❌ Cancel to skip.`,
-        { parse_mode: "Markdown", ...CANCEL_KB },
+        `📝 Any *remarks or additional details*? (e.g. delivery area, preferred timing, questions)`,
+        { parse_mode: "Markdown", ...SKIP_CANCEL_KB },
       );
       break;
     }
 
     case "VOUCHER_REMARKS": {
-      await submitVoucherEnquiry(ctx, userId, session, text === "❌ Cancel" ? "" : text);
+      await submitVoucherEnquiry(ctx, userId, session, text === "⏭️ No remarks" ? "" : text);
       break;
     }
+  }
+}
+
+async function goToVoucherDetails(ctx: Context, userId: number, session: Session) {
+  const saved = await tryGetSavedDetails(userId);
+  if (saved) {
+    setState(userId, "VOUCHER_CONFIRM_DETAILS", {
+      savedName: saved.name,
+      savedPhone: saved.phone,
+    });
+    await ctx.reply(
+      `We found your previous details:\n\n👤 *Name:* ${saved.name}\n📱 *Phone:* ${saved.phone}\n\nAre these still correct?`,
+      { parse_mode: "Markdown", ...CONFIRM_DETAILS_KB },
+    );
+  } else {
+    setState(userId, "VOUCHER_NAME");
+    await ctx.reply(`👤 Please enter your *full name*:`, {
+      parse_mode: "Markdown", ...CANCEL_KB,
+    });
   }
 }
 
@@ -610,7 +838,6 @@ async function submitVoucherEnquiry(
   const phone = d["voucherPhone"] ?? "Not provided";
   const product = d["voucherProduct"] ?? "Not specified";
   const photoId = d["voucherPhotoId"] ?? "";
-  const voucherIntent = d["voucherIntent"] ?? "Not specified";
   const telegramUser = ctx.from?.username ? `@${ctx.from.username}` : `ID:${userId}`;
   const productDisplay = photoId ? "[Product screenshot attached]" : product;
 
@@ -623,7 +850,7 @@ async function submitVoucherEnquiry(
       telegramUsername: telegramUser,
       enquiryType: "Climate Voucher Enquiry",
       productLink: productDisplay,
-      voucherIntent,
+      voucherIntent: "Climate Voucher (scanned at delivery)",
       message: remarks || "No additional remarks",
     });
 
@@ -635,15 +862,15 @@ async function submitVoucherEnquiry(
         `👤 Customer: ${name}\n` +
         `📱 Phone: ${phone}\n` +
         `💬 Telegram: ${telegramUser}\n` +
-        `🌿 Voucher Intent: ${voucherIntent}\n` +
         `🗓 Time: ${ts}\n\n` +
         `*Product:*\n${productDisplay}\n\n` +
         (remarks ? `*Remarks:*\n${remarks}\n\n` : "") +
-        `*Action Required:*\nVerify stock, voucher eligibility, final price, and contact customer.`;
+        `*Action Required:*\nVerify stock, Climate Voucher eligibility, final price, and contact customer.`;
 
       const resolveBtn = Markup.inlineKeyboard([
         [Markup.button.callback("✅ Mark Resolved", `resolve_enq:${enquiryId}`)],
       ]).reply_markup;
+
       if (photoId) {
         await ctx.telegram.sendPhoto(staffGroupId, photoId, {
           caption: staffMsg,
@@ -660,9 +887,7 @@ async function submitVoucherEnquiry(
 
     resetSession(userId);
     await ctx.reply(
-      `✅ *Voucher Enquiry Submitted!*\n\n` +
-        `🎫 *Enquiry ID:* \`${enquiryId}\`\n\n` +
-        `Our staff will verify the product eligibility and contact you at *${phone}* shortly. Thank you! 🙏`,
+      `✅ *Voucher Enquiry Submitted!*\n\n🎫 *Enquiry ID:* \`${enquiryId}\`\n\nOur staff will verify the product eligibility and contact you at *${phone}* shortly. Thank you! 🙏`,
       { parse_mode: "Markdown", ...MAIN_MENU },
     );
   } catch (err) {
@@ -682,26 +907,23 @@ async function handleFaq(ctx: Context, userId: number, text: string) {
       return;
     }
   }
-  // Re-show FAQ menu
   setState(userId, "FAQ_MENU");
-  await ctx.reply(
-    `❓ *FAQ / Common Questions*\n\nWhat would you like to know?`,
-    { parse_mode: "Markdown", ...choiceKB(FAQ_TOPICS) },
-  );
+  await ctx.reply(`❓ *FAQ / Common Questions*\n\nWhat would you like to know?`, {
+    parse_mode: "Markdown", ...choiceKB(FAQ_TOPICS),
+  });
 }
 
 // ── SPEAK TO STAFF ─────────────────────────────────────────────────────────────
+// Primary: Order ID found → category → message (name/phone pulled from order record)
+// Fallback: No Order ID → check saved details → name + phone → category → message
 async function handleSpeakToStaff(ctx: Context, userId: number, text: string, session: Session) {
   switch (session.state) {
     case "SPEAK_ORDER_ID": {
       if (text === "🆕 I don't have an Order ID") {
-        // Check for saved details first
         const saved = await tryGetSavedDetails(userId);
         if (saved) {
           setState(userId, "SPEAK_CONFIRM_DETAILS", {
-            speakOrderId: "",
-            savedName: saved.name,
-            savedPhone: saved.phone,
+            speakOrderId: "", savedName: saved.name, savedPhone: saved.phone,
           });
           await ctx.reply(
             `We found your previous details:\n\n👤 *Name:* ${saved.name}\n📱 *Phone:* ${saved.phone}\n\nAre these still correct?`,
@@ -710,25 +932,21 @@ async function handleSpeakToStaff(ctx: Context, userId: number, text: string, se
         } else {
           setState(userId, "SPEAK_NAME_NO_ORDER", { speakOrderId: "" });
           await ctx.reply(`Please enter your *full name*:`, {
-            parse_mode: "Markdown",
-            ...CANCEL_KB,
+            parse_mode: "Markdown", ...CANCEL_KB,
           });
         }
         return;
       }
-
       const invNo = text.trim().toUpperCase();
       let order: OrderSummary | null = null;
       try { order = await getOrderByInvoiceNo(invNo); } catch {}
-
       if (!order) {
         await ctx.reply(
-          `❌ Order ID *${invNo}* was not found.\n\nPlease double-check your Order ID, or tap *I don't have an Order ID* to continue anyway.`,
+          `❌ Order ID *${invNo}* was not found.\n\nPlease double-check your Order ID, or tap *I don't have an Order ID* to continue without one.`,
           { parse_mode: "Markdown", ...Markup.keyboard([["🆕 I don't have an Order ID"], ["❌ Cancel"]]).resize() },
         );
         return;
       }
-
       setState(userId, "SPEAK_CATEGORY", {
         speakOrderId: invNo,
         speakName: order.customerName,
@@ -748,8 +966,7 @@ async function handleSpeakToStaff(ctx: Context, userId: number, text: string, se
       } else if (text === "✏️ Update my details") {
         setState(userId, "SPEAK_NAME_NO_ORDER", { speakOrderId: "" });
         await ctx.reply(`Please enter your *full name*:`, {
-          parse_mode: "Markdown",
-          ...CANCEL_KB,
+          parse_mode: "Markdown", ...CANCEL_KB,
         });
       } else {
         await ctx.reply("Please choose an option below:", CONFIRM_DETAILS_KB);
@@ -764,18 +981,14 @@ async function handleSpeakToStaff(ctx: Context, userId: number, text: string, se
       }
       setState(userId, "SPEAK_PHONE_NO_ORDER", { speakName: text.trim() });
       await ctx.reply(`📱 What is your *Singapore phone number*?`, {
-        parse_mode: "Markdown",
-        ...CANCEL_KB,
+        parse_mode: "Markdown", ...CANCEL_KB,
       });
       break;
     }
 
     case "SPEAK_PHONE_NO_ORDER": {
       if (!isValidSGPhone(text)) {
-        await ctx.reply(
-          "❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).",
-          CANCEL_KB,
-        );
+        await ctx.reply("❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).", CANCEL_KB);
         return;
       }
       setState(userId, "SPEAK_CATEGORY", { speakPhone: text.trim() });
@@ -789,10 +1002,9 @@ async function handleSpeakToStaff(ctx: Context, userId: number, text: string, se
         return;
       }
       setState(userId, "SPEAK_MESSAGE", { speakCategory: text });
-      await ctx.reply(
-        `Please *type your message* and we will get back to you as soon as possible:`,
-        { parse_mode: "Markdown", ...CANCEL_KB },
-      );
+      await ctx.reply(`Please *type your message* and we will get back to you as soon as possible:`, {
+        parse_mode: "Markdown", ...CANCEL_KB,
+      });
       break;
     }
 
@@ -847,82 +1059,6 @@ async function handleSpeakToStaff(ctx: Context, userId: number, text: string, se
   }
 }
 
-// ── NEW CUSTOMER (reached from Speak to Staff if no order) ────────────────────
-async function handleNewCustomerFlow(
-  ctx: Context,
-  userId: number,
-  text: string,
-  session: Session,
-) {
-  switch (session.state) {
-    case "NEW_CUST_NAME":
-      if (!isValidName(text)) {
-        await ctx.reply("❌ Please enter your full name, e.g. Tan Wei Ming.", CANCEL_KB);
-        return;
-      }
-      setState(userId, "NEW_CUST_PHONE", { ncName: text.trim() });
-      await ctx.reply(`📱 What is your *Singapore phone number*?`, {
-        parse_mode: "Markdown",
-        ...CANCEL_KB,
-      });
-      break;
-
-    case "NEW_CUST_PHONE":
-      if (!isValidSGPhone(text)) {
-        await ctx.reply(
-          "❌ Please enter a valid Singapore mobile number starting with 8 or 9 (e.g. 91234567).",
-          CANCEL_KB,
-        );
-        return;
-      }
-      setState(userId, "NEW_CUST_MESSAGE", { ncPhone: text.trim() });
-      await ctx.reply(`💬 Please *type your message* for our staff:`, {
-        parse_mode: "Markdown",
-        ...CANCEL_KB,
-      });
-      break;
-
-    case "NEW_CUST_MESSAGE": {
-      const d = session.data;
-      const ts = sgTimestamp();
-      const ticketId = generateId("TKT");
-      const telegramUser = ctx.from?.username ? `@${ctx.from.username}` : `ID:${userId}`;
-
-      try {
-        await appendRow("Staff Support", [
-          ticketId, ts, d["ncName"] ?? "", d["ncPhone"] ?? "",
-          "New Customer Enquiry", text, "", "Issue Raised",
-        ]);
-
-        const staffGroupId = process.env["STAFF_GROUP_CHAT_ID"];
-        if (staffGroupId) {
-          await ctx.telegram.sendMessage(
-            staffGroupId,
-            `🆕 *New Customer Enquiry*\n\n🎫 Ticket: ${ticketId}\n👤 Name: ${d["ncName"] ?? ""}\n📱 Phone: ${d["ncPhone"] ?? ""}\n💬 Telegram: ${telegramUser}\n🗓 Time: ${ts}\n\n*Message:*\n${text}`,
-            {
-              parse_mode: "Markdown",
-              reply_markup: Markup.inlineKeyboard([
-                [Markup.button.callback("✅ Mark Resolved", `resolve_tkt:${ticketId}`)],
-              ]).reply_markup,
-            },
-          );
-        }
-
-        resetSession(userId);
-        await ctx.reply(
-          `✅ *Message sent!*\n\n🎫 Ticket: \`${ticketId}\`\n\nA staff member will contact you at *${d["ncPhone"] ?? ""}* shortly. Thank you!`,
-          { parse_mode: "Markdown", ...MAIN_MENU },
-        );
-      } catch (err) {
-        logger.error({ err }, "Failed to save new customer ticket");
-        await ctx.reply("❌ Something went wrong. Please try again.", MAIN_MENU);
-        resetSession(userId);
-      }
-      break;
-    }
-  }
-}
-
 // ── Launch — all bot registration happens here ─────────────────────────────────
 export async function startBot() {
   const token = process.env["TELEGRAM_BOT_TOKEN"];
@@ -958,10 +1094,9 @@ export async function startBot() {
     }
     resetSession(userId);
     setState(userId, "STAFF_LOOKUP_ID");
-    await ctx.reply(
-      `🔍 *Staff Order Lookup*\n\nEnter the *Order ID / Invoice ID* to look up:`,
-      { parse_mode: "Markdown", ...CANCEL_KB },
-    );
+    await ctx.reply(`🔍 *Staff Order Lookup*\n\nEnter the *Order ID / Invoice ID* to look up:`, {
+      parse_mode: "Markdown", ...CANCEL_KB,
+    });
   });
 
   // ── Photo handler ─────────────────────────────────────────────────────────
@@ -973,13 +1108,21 @@ export async function startBot() {
 
     if (session.state === "PAY_PROOF_PHOTO") {
       await submitPaymentProof(ctx, userId, session, fileId);
-    } else if (session.state === "VOUCHER_PRODUCT") {
-      // Customer uploaded a product screenshot instead of a link
-      setState(userId, "VOUCHER_INTENT", { voucherProduct: "[Product screenshot]", voucherPhotoId: fileId });
+
+    } else if (session.state === "PAY_PROOF_NO_ORDER_PHOTO") {
+      // Manual payment proof — store photo and ask for optional remarks
+      setState(userId, "PAY_PROOF_NO_ORDER_REMARKS", { noOrderPhotoId: fileId });
       await ctx.reply(
-        `📷 Product screenshot received!\n\nAre you planning to use a *Climate Voucher* for this purchase?`,
-        choiceKB(VOUCHER_INTENTS),
+        `📷 Screenshot received!\n\nAny *remarks or additional details*? (e.g. payment reference, bank name, transfer time)`,
+        { parse_mode: "Markdown", ...SKIP_CANCEL_KB },
       );
+
+    } else if (session.state === "VOUCHER_PRODUCT") {
+      // Product screenshot uploaded instead of a link
+      setState(userId, "VOUCHER_PRODUCT", { voucherProduct: "[Product screenshot]", voucherPhotoId: fileId });
+      await ctx.reply(`📷 Product screenshot received! Let's get your contact details.`);
+      await goToVoucherDetails(ctx, userId, getSession(userId));
+
     } else {
       await ctx.reply("📷 Photo received. Please use the menu to start a request.", MAIN_MENU);
     }
@@ -990,10 +1133,8 @@ export async function startBot() {
     const invoiceNo = ctx.match[1]!;
     const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
     const ts = sgTimestamp();
-
     try {
       const customerChatId = await updateOrderPaid(invoiceNo, staffId, ts);
-
       try {
         const origCaption =
           ("caption" in (ctx.callbackQuery.message ?? {})
@@ -1004,9 +1145,7 @@ export async function startBot() {
           { parse_mode: "Markdown", reply_markup: { inline_keyboard: [] } },
         );
       } catch { /* Non-fatal */ }
-
       await ctx.answerCbQuery(`✅ ${invoiceNo} marked as Paid!`);
-
       if (customerChatId) {
         try {
           await ctx.telegram.sendMessage(
@@ -1020,6 +1159,90 @@ export async function startBot() {
       }
     } catch (err) {
       logger.error({ err }, "Failed to mark order as paid");
+      await ctx.answerCbQuery("❌ Error updating — please try again.");
+    }
+  });
+
+  // ── Inline button: ⏰ Send Payment Reminder ───────────────────────────────
+  bot.action(/^remind:(.+)$/, async (ctx) => {
+    const invoiceNo = ctx.match[1]!;
+    const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
+    const ts = sgTimestamp();
+    let order: OrderSummary | null = null;
+    try { order = await getOrderByInvoiceNo(invoiceNo); } catch {}
+    if (!order) { await ctx.answerCbQuery("⚠️ Order not found."); return; }
+    if (!order.telegramChatId?.trim()) {
+      await ctx.answerCbQuery("⚠️ Customer has no Telegram linked — cannot send reminder.");
+      return;
+    }
+    const reminderMsg =
+      `⏰ *Payment Reminder — Etronin Home*\n\n` +
+      `Hi ${safe(order.customerName)}! 👋\n\n` +
+      `This is a friendly reminder that your order *\`${invoiceNo}\`* is still awaiting payment.\n\n` +
+      (order.products ? `🛒 *Products:* ${safe(order.products)}\n` : "") +
+      `💰 *Total Amount:* ${money(order.totalAmount)}\n\n` +
+      `Please make payment and tap *📤 Submit Payment Proof* to upload your screenshot.\n\n` +
+      `If you have any questions, tap *👨‍💼 Speak to Staff*. Thank you! 🙏`;
+    try {
+      await ctx.telegram.sendMessage(order.telegramChatId, reminderMsg, { parse_mode: "Markdown" });
+      await logReminderSent(invoiceNo, staffId, ts);
+      try {
+        await ctx.editMessageText(
+          `⏰ *Payment reminder sent*\n\n👤 Customer: ${safe(order.customerName)}\n🔖 Order: ${invoiceNo}\n🗓 Sent by ${staffId} at ${ts}`,
+          { parse_mode: "Markdown", reply_markup: { inline_keyboard: [] } },
+        );
+      } catch { /* Non-fatal */ }
+      await ctx.answerCbQuery(`✅ Reminder sent to ${safe(order.customerName)}`);
+    } catch (err) {
+      logger.error({ err }, "Failed to send payment reminder");
+      await ctx.answerCbQuery("❌ Could not send — customer may not have started the bot.");
+    }
+  });
+
+  // ── Inline button: ✅ Mark Resolved (Staff Support tickets) ──────────────
+  bot.action(/^resolve_tkt:(.+)$/, async (ctx) => {
+    const ticketId = ctx.match[1]!;
+    const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
+    const ts = sgTimestamp();
+    try {
+      const found = await markTicketResolved(ticketId, staffId, ts);
+      if (!found) { await ctx.answerCbQuery("⚠️ Ticket not found in sheet."); return; }
+      const msg = ctx.callbackQuery.message;
+      const suffix = `\n\n✅ *Resolved by ${staffId}*\n🗓 ${ts}`;
+      try {
+        if (msg && "text" in msg) {
+          await ctx.editMessageText(msg.text + suffix, { parse_mode: "Markdown", reply_markup: { inline_keyboard: [] } });
+        } else if (msg && "caption" in msg) {
+          await ctx.editMessageCaption((msg.caption ?? "") + suffix, { parse_mode: "Markdown", reply_markup: { inline_keyboard: [] } });
+        }
+      } catch { /* Non-fatal */ }
+      await ctx.answerCbQuery(`✅ ${ticketId} marked as Resolved`);
+    } catch (err) {
+      logger.error({ err }, "Failed to mark ticket resolved");
+      await ctx.answerCbQuery("❌ Error updating — please try again.");
+    }
+  });
+
+  // ── Inline button: ✅ Mark Resolved (Enquiries) ───────────────────────────
+  bot.action(/^resolve_enq:(.+)$/, async (ctx) => {
+    const enquiryId = ctx.match[1]!;
+    const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
+    const ts = sgTimestamp();
+    try {
+      const found = await markEnquiryResolved(enquiryId, staffId, ts);
+      if (!found) { await ctx.answerCbQuery("⚠️ Enquiry not found in sheet."); return; }
+      const msg = ctx.callbackQuery.message;
+      const suffix = `\n\n✅ *Resolved by ${staffId}*\n🗓 ${ts}`;
+      try {
+        if (msg && "text" in msg) {
+          await ctx.editMessageText(msg.text + suffix, { parse_mode: "Markdown", reply_markup: { inline_keyboard: [] } });
+        } else if (msg && "caption" in msg) {
+          await ctx.editMessageCaption((msg.caption ?? "") + suffix, { parse_mode: "Markdown", reply_markup: { inline_keyboard: [] } });
+        }
+      } catch { /* Non-fatal */ }
+      await ctx.answerCbQuery(`✅ ${enquiryId} marked as Resolved`);
+    } catch (err) {
+      logger.error({ err }, "Failed to mark enquiry resolved");
       await ctx.answerCbQuery("❌ Error updating — please try again.");
     }
   });
@@ -1059,8 +1282,8 @@ export async function startBot() {
         case "📄 Request Invoice Copy":
           setState(userId, "INVOICE_COPY_INPUT");
           await ctx.reply(
-            `📄 *Request Invoice Copy*\n\nPlease enter your *Order ID / Invoice ID* (e.g. INV-0001):`,
-            { parse_mode: "Markdown", ...CANCEL_KB },
+            `📄 *Request Invoice Copy*\n\nPlease enter your *Order ID / Invoice ID* (e.g. INV-0001):\n\nDon't know your Order ID? Use the buttons below.`,
+            { parse_mode: "Markdown", ...NO_ORDER_ID_KB },
           );
           return;
 
@@ -1085,10 +1308,9 @@ export async function startBot() {
 
         case "❓ FAQ / Common Questions":
           setState(userId, "FAQ_MENU");
-          await ctx.reply(
-            `❓ *FAQ / Common Questions*\n\nWhat would you like to know?`,
-            { parse_mode: "Markdown", ...choiceKB(FAQ_TOPICS) },
-          );
+          await ctx.reply(`❓ *FAQ / Common Questions*\n\nWhat would you like to know?`, {
+            parse_mode: "Markdown", ...choiceKB(FAQ_TOPICS),
+          });
           return;
 
         default:
@@ -1100,131 +1322,13 @@ export async function startBot() {
     // State-based routing
     if (session.state === "STAFF_LOOKUP_ID") return handleStaffLookup(ctx, userId, text);
     if (session.state.startsWith("ORDER_STATUS_")) return handleOrderStatus(ctx, userId, text, session);
-    if (session.state === "INVOICE_COPY_INPUT") return handleInvoiceCopy(ctx, userId, text);
+    if (session.state.startsWith("INVOICE_COPY_")) return handleInvoiceCopy(ctx, userId, text, session);
     if (session.state.startsWith("PAY_PROOF")) return handlePayProof(ctx, userId, text, session);
     if (session.state.startsWith("VOUCHER_")) return handleVoucher(ctx, userId, text, session);
     if (session.state === "FAQ_MENU") return handleFaq(ctx, userId, text);
     if (session.state.startsWith("SPEAK_")) return handleSpeakToStaff(ctx, userId, text, session);
-    if (session.state.startsWith("NEW_CUST_")) return handleNewCustomerFlow(ctx, userId, text, session);
 
     await sendMenu(ctx);
-  });
-
-  // ── Inline button: ⏰ Send Payment Reminder ──────────────────────────────
-  bot.action(/^remind:(.+)$/, async (ctx) => {
-    const invoiceNo = ctx.match[1]!;
-    const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
-    const ts = sgTimestamp();
-
-    let order: OrderSummary | null = null;
-    try { order = await getOrderByInvoiceNo(invoiceNo); } catch {}
-
-    if (!order) {
-      await ctx.answerCbQuery("⚠️ Order not found.");
-      return;
-    }
-    if (!order.telegramChatId?.trim()) {
-      await ctx.answerCbQuery("⚠️ Customer has no Telegram linked — cannot send reminder.");
-      return;
-    }
-
-    const reminderMsg =
-      `⏰ *Payment Reminder — Etronin Home*\n\n` +
-      `Hi ${safe(order.customerName)}! 👋\n\n` +
-      `This is a friendly reminder that your order *\`${invoiceNo}\`* is still awaiting payment.\n\n` +
-      (order.products ? `🛒 *Products:* ${safe(order.products)}\n` : "") +
-      `💰 *Total Amount:* ${money(order.totalAmount)}\n\n` +
-      `Please make payment and tap *📤 Submit Payment Proof* to upload your screenshot.\n\n` +
-      `If you have any questions, tap *👨‍💼 Speak to Staff*. Thank you! 🙏`;
-
-    try {
-      await ctx.telegram.sendMessage(order.telegramChatId, reminderMsg, { parse_mode: "Markdown" });
-      await logReminderSent(invoiceNo, staffId, ts);
-
-      try {
-        await ctx.editMessageText(
-          `⏰ *Payment reminder sent*\n\n👤 Customer: ${safe(order.customerName)}\n🔖 Order: ${invoiceNo}\n🗓 Sent by ${staffId} at ${ts}`,
-          { parse_mode: "Markdown", reply_markup: { inline_keyboard: [] } },
-        );
-      } catch { /* Non-fatal */ }
-
-      await ctx.answerCbQuery(`✅ Reminder sent to ${safe(order.customerName)}`);
-    } catch (err) {
-      logger.error({ err }, "Failed to send payment reminder");
-      await ctx.answerCbQuery("❌ Could not send — customer may not have started the bot.");
-    }
-  });
-
-  // ── Inline button: ✅ Mark Resolved (Staff Support tickets) ──────────────
-  bot.action(/^resolve_tkt:(.+)$/, async (ctx) => {
-    const ticketId = ctx.match[1]!;
-    const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
-    const ts = sgTimestamp();
-
-    try {
-      const found = await markTicketResolved(ticketId, staffId, ts);
-      if (!found) {
-        await ctx.answerCbQuery("⚠️ Ticket not found in sheet.");
-        return;
-      }
-
-      const msg = ctx.callbackQuery.message;
-      const suffix = `\n\n✅ *Resolved by ${staffId}*\n🗓 ${ts}`;
-      try {
-        if (msg && "text" in msg) {
-          await ctx.editMessageText(msg.text + suffix, {
-            parse_mode: "Markdown",
-            reply_markup: { inline_keyboard: [] },
-          });
-        } else if (msg && "caption" in msg) {
-          await ctx.editMessageCaption((msg.caption ?? "") + suffix, {
-            parse_mode: "Markdown",
-            reply_markup: { inline_keyboard: [] },
-          });
-        }
-      } catch { /* Non-fatal — message may be too old to edit */ }
-
-      await ctx.answerCbQuery(`✅ ${ticketId} marked as Resolved`);
-    } catch (err) {
-      logger.error({ err }, "Failed to mark ticket resolved");
-      await ctx.answerCbQuery("❌ Error updating — please try again.");
-    }
-  });
-
-  // ── Inline button: ✅ Mark Resolved (Voucher / Enquiries) ────────────────
-  bot.action(/^resolve_enq:(.+)$/, async (ctx) => {
-    const enquiryId = ctx.match[1]!;
-    const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id ?? "unknown");
-    const ts = sgTimestamp();
-
-    try {
-      const found = await markEnquiryResolved(enquiryId, staffId, ts);
-      if (!found) {
-        await ctx.answerCbQuery("⚠️ Enquiry not found in sheet.");
-        return;
-      }
-
-      const msg = ctx.callbackQuery.message;
-      const suffix = `\n\n✅ *Resolved by ${staffId}*\n🗓 ${ts}`;
-      try {
-        if (msg && "text" in msg) {
-          await ctx.editMessageText(msg.text + suffix, {
-            parse_mode: "Markdown",
-            reply_markup: { inline_keyboard: [] },
-          });
-        } else if (msg && "caption" in msg) {
-          await ctx.editMessageCaption((msg.caption ?? "") + suffix, {
-            parse_mode: "Markdown",
-            reply_markup: { inline_keyboard: [] },
-          });
-        }
-      } catch { /* Non-fatal */ }
-
-      await ctx.answerCbQuery(`✅ ${enquiryId} marked as Resolved`);
-    } catch (err) {
-      logger.error({ err }, "Failed to mark enquiry resolved");
-      await ctx.answerCbQuery("❌ Error updating — please try again.");
-    }
   });
 
   // dropPendingUpdates prevents 409 Conflict on restarts
