@@ -3,6 +3,7 @@ import { message } from "telegraf/filters";
 import {
   appendEnquiry,
   appendRow,
+  appendToOrderNotes,
   ensureSheetHeaders,
   generateId,
   getCustomerByTelegramId,
@@ -14,6 +15,7 @@ import {
   markTicketResolved,
   sgTimestamp,
   updateOrderPaid,
+  updateOrderStatus,
   updatePaymentProof,
   upsertCustomerProfile,
   type OrderSummary,
@@ -688,7 +690,14 @@ async function submitPaymentProof(ctx: Context, userId: number, session: Session
         caption,
         parse_mode: "Markdown",
         reply_markup: Markup.inlineKeyboard([
-          [Markup.button.callback("✅ Mark as Paid", `paid:${invoiceNo}`)],
+          [
+            Markup.button.callback("✅ Mark as Paid", `paid:${invoiceNo}`),
+            Markup.button.callback("❌ Reject Proof", `reject_proof:${invoiceNo}`),
+          ],
+          [
+            Markup.button.callback("📝 Add Remark", `add_remark:${invoiceNo}`),
+            Markup.button.callback("📞 Follow Up Required", `follow_up:${invoiceNo}`),
+          ],
         ]).reply_markup,
       });
     }
@@ -1081,6 +1090,137 @@ async function handleSpeakToStaff(ctx: Context, userId: number, text: string, se
       }
       break;
     }
+  }
+}
+
+// ── ORDER STATUS UPDATE (staff) ────────────────────────────────────────────────
+const ORDER_STATUS_OPTIONS = [
+  "Pending Payment",
+  "Awaiting Verification",
+  "Processing",
+  "Ready for Delivery",
+  "Delivered",
+  "Issue Pending",
+];
+
+// Customer-facing message for each status change (only statuses that warrant notification)
+function statusNotifyMsg(invoiceNo: string, status: string): string | null {
+  switch (status) {
+    case "Processing":
+      return (
+        `📦 *Order Update — Etronin Home*\n\n` +
+        `Your order *\`${invoiceNo}\`* is now being *processed*.\n\n` +
+        `We will contact you soon to arrange delivery. Thank you for your patience! 🙏`
+      );
+    case "Ready for Delivery":
+      return (
+        `🚚 *Ready for Delivery — Etronin Home*\n\n` +
+        `Great news! Your order *\`${invoiceNo}\`* is *ready for delivery*.\n\n` +
+        `Our team will contact you shortly to schedule your delivery slot. Thank you! 🙏`
+      );
+    case "Delivered":
+      return (
+        `✅ *Delivered — Etronin Home*\n\n` +
+        `Your order *\`${invoiceNo}\`* has been successfully *delivered*.\n\n` +
+        `Thank you for choosing Etronin Home! If you have any questions or issues, tap *👨‍💼 Speak to Staff*. 🙏`
+      );
+    case "Issue Pending":
+      return (
+        `⚠️ *Order Update — Etronin Home*\n\n` +
+        `Our team is looking into an issue with your order *\`${invoiceNo}\`*.\n\n` +
+        `We will follow up with you shortly. Tap *👨‍💼 Speak to Staff* if you need immediate assistance.`
+      );
+    default:
+      return null;
+  }
+}
+
+async function handleStaffStatus(ctx: Context, userId: number, text: string, session: Session) {
+  switch (session.state) {
+    case "STAFF_STATUS_INPUT": {
+      const invNo = text.trim().toUpperCase();
+      let order: OrderSummary | null = null;
+      try { order = await getOrderByInvoiceNo(invNo); } catch {}
+      if (!order) {
+        await ctx.reply(
+          `❌ Order *${invNo}* not found. Please check the Order ID and try again:`,
+          { parse_mode: "Markdown", ...CANCEL_KB },
+        );
+        return;
+      }
+      setState(userId, "STAFF_STATUS_PICK", { statusInvoiceNo: invNo });
+      const card =
+        `📦 *Update Order Status*\n\n` +
+        `🔖 Order: \`${invNo}\`\n` +
+        `👤 Customer: ${safe(order.customerName)}\n` +
+        `📱 Phone: ${safe(order.phone)}\n` +
+        `📌 Payment Status: ${safe(order.paymentStatus, "Not set")}\n` +
+        `📦 Order Status: ${safe(order.orderStatus, "Not set")}\n\n` +
+        `Select the new status:`;
+      await ctx.reply(card, { parse_mode: "Markdown", ...choiceKB(ORDER_STATUS_OPTIONS) });
+      break;
+    }
+
+    case "STAFF_STATUS_PICK": {
+      if (!ORDER_STATUS_OPTIONS.includes(text)) {
+        await ctx.reply("Please select one of the status options below:", choiceKB(ORDER_STATUS_OPTIONS));
+        return;
+      }
+      const invoiceNo = session.data["statusInvoiceNo"] ?? "";
+      const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(userId);
+      const ts = sgTimestamp();
+
+      // Payment-related statuses → update paymentStatus col; fulfilment → orderStatus col
+      const isPaymentStatus = ["Pending Payment", "Awaiting Verification"].includes(text);
+      const result = await updateOrderStatus(
+        invoiceNo,
+        isPaymentStatus ? null : text,
+        isPaymentStatus ? text : null,
+        staffId,
+        ts,
+      );
+
+      resetSession(userId);
+
+      if (!result.found) {
+        await ctx.reply(`❌ Order *${invoiceNo}* not found — nothing was changed.`, { parse_mode: "Markdown", ...MAIN_MENU });
+        return;
+      }
+
+      // Notify the customer if possible
+      const notify = statusNotifyMsg(invoiceNo, text);
+      if (notify && result.telegramChatId) {
+        try { await ctx.telegram.sendMessage(result.telegramChatId, notify, { parse_mode: "Markdown" }); } catch {}
+      }
+
+      const notified = notify && result.telegramChatId ? " _(customer notified)_" : "";
+      await ctx.reply(
+        `✅ *Order status updated*\n\n🔖 Order: \`${invoiceNo}\`\n📌 New Status: ${text}\n🗓 Updated by ${staffId} at ${ts}${notified}`,
+        { parse_mode: "Markdown", ...MAIN_MENU },
+      );
+      break;
+    }
+  }
+}
+
+// ── ADD REMARK state (staff types a remark after tapping 📝 Add Remark) ────────
+async function handleStaffRemark(ctx: Context, userId: number, text: string, session: Session) {
+  if (session.state !== "STAFF_REMARK_INPUT") return;
+  const invoiceNo = session.data["remarkInvoiceNo"] ?? "";
+  const staffId = ctx.from?.username ? `@${ctx.from.username}` : String(userId);
+  const ts = sgTimestamp();
+  const note = `Remark by ${staffId} on ${ts}: ${text}`;
+  try {
+    await appendToOrderNotes(invoiceNo, note);
+    resetSession(userId);
+    await ctx.reply(
+      `📝 *Remark saved*\n\n🔖 Order: \`${invoiceNo}\`\n💬 Remark: ${text}`,
+      { parse_mode: "Markdown", ...MAIN_MENU },
+    );
+  } catch (err) {
+    logger.error({ err }, "Failed to save remark");
+    await ctx.reply("❌ Could not save remark. Please try again.", MAIN_MENU);
+    resetSession(userId);
   }
 }
 

@@ -400,6 +400,41 @@ export async function appendEnquiry(values: {
 }
 
 // Log a payment reminder in the order's Notes column.
+// Append a note/remark to an order's Notes column.
+export async function appendToOrderNotes(invoiceNo: string, note: string): Promise<boolean> {
+  const key = invoiceNo.trim().toUpperCase();
+  const rows = await getRows("Orders");
+  const idx = rows.findIndex((r, i) => i > 0 && (r[0] ?? "").trim().toUpperCase() === key);
+  if (idx === -1) return false;
+  const existing = (rows[idx]?.[ORDER_COL.notes - 1] ?? "").trim();
+  await updateRow("Orders", idx + 1, ORDER_COL.notes, existing ? `${existing}; ${note}` : note);
+  return true;
+}
+
+// Update the Order Status and/or Payment Status for an order.
+// Returns whether the order was found and the customer's Telegram Chat ID (if any).
+export async function updateOrderStatus(
+  invoiceNo: string,
+  orderStatus: string | null,
+  paymentStatus: string | null,
+  staffId: string,
+  ts: string,
+): Promise<{ found: boolean; telegramChatId: string | null }> {
+  const key = invoiceNo.trim().toUpperCase();
+  const rows = await getRows("Orders");
+  const idx = rows.findIndex((r, i) => i > 0 && (r[0] ?? "").trim().toUpperCase() === key);
+  if (idx === -1) return { found: false, telegramChatId: null };
+  const sheetRow = idx + 1;
+  if (paymentStatus) await updateRow("Orders", sheetRow, ORDER_COL.paymentStatus, paymentStatus);
+  if (orderStatus) await updateRow("Orders", sheetRow, ORDER_COL.orderStatus, orderStatus);
+  const label = orderStatus ?? paymentStatus ?? "unknown";
+  const note = `Status → ${label} (by ${staffId}, ${ts})`;
+  const existing = (rows[idx]?.[ORDER_COL.notes - 1] ?? "").trim();
+  await updateRow("Orders", sheetRow, ORDER_COL.notes, existing ? `${existing}; ${note}` : note);
+  const telegramChatId = (rows[idx]?.[ORDER_COL.telegramChatId - 1] ?? "").trim() || null;
+  return { found: true, telegramChatId };
+}
+
 export async function logReminderSent(
   invoiceNo: string,
   staffId: string,
