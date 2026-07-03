@@ -27,7 +27,5 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
-      - name: Build
-        run: pnpm run build
-        env:
-          PORT: 8080
+      - name: Build server
+        run: pnpm --filter @workspace/api-server run build
